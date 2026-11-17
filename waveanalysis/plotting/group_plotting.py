@@ -17,13 +17,45 @@ def _axis_label(display: str, param: str) -> str:
     return f'{display} ({unit})' if unit else display
 
 
-def _shorten_labels(names: list, max_len: int = 24) -> list:
+_LABEL_SEPS = '_- .'
+
+
+def _strip_common(base: list) -> list:
+    """Remove the prefix and suffix shared by every name, cut back to a
+    separator so tokens stay whole (e.g. 'c-001' never becomes '01')."""
+    if len(base) < 2:
+        return base
+
+    prefix = base[0]
+    for s in base[1:]:
+        while prefix and not s.startswith(prefix):
+            prefix = prefix[:-1]
+    cut = max(prefix.rfind(c) for c in _LABEL_SEPS) + 1
+    prefix = prefix[:cut]
+    if prefix:
+        base = [s[len(prefix):] or s for s in base]
+
+    suffix = base[0]
+    for s in base[1:]:
+        while suffix and not s.endswith(suffix):
+            suffix = suffix[1:]
+    seps = [suffix.find(c) for c in _LABEL_SEPS if c in suffix]
+    suffix = suffix[min(seps):] if seps else ''
+    if suffix:
+        base = [s[:-len(suffix)] or s for s in base]
+    return base
+
+
+def _shorten_labels(names: list, max_len: int = 24, groups: list = None) -> list:
     '''Trim long image filenames for x-tick labels.
 
-    Drops the file extension and any leading run shared by every name (cut back
-    to a separator so tokens stay intact), then elides the middle of anything
-    still longer than max_len — keeping the head and the distinguishing tail
-    (e.g. the trailing '-1' / '-2') so images remain identifiable.
+    Drops the file extension and the prefix/suffix shared by every name (cut
+    back to a separator so tokens stay intact). When ``groups`` (one per name)
+    is given, a leading group name is also dropped, since the plot already
+    labels each group block. Anything still longer than max_len has its middle
+    elided, keeping the head and the distinguishing tail.
+
+    e.g. 'MAX_415DCE_OCRL-0nM_c-001_raw_crop_diff12.tif' (group '0nM') -> 'c-001'
     '''
     base = []
     for n in names:
@@ -34,18 +66,16 @@ def _shorten_labels(names: list, max_len: int = 24) -> list:
                 break
         base.append(n)
 
-    if len(base) > 1:
-        prefix = base[0]
-        for s in base[1:]:
-            while prefix and not s.startswith(prefix):
-                prefix = prefix[:-1]
-            if not prefix:
-                break
-        if prefix:
-            cut = max(prefix.rfind('_'), prefix.rfind('-'), prefix.rfind(' ')) + 1
-            prefix = prefix[:cut]
-            if prefix:
-                base = [s[len(prefix):] or s for s in base]
+    base = _strip_common(base)
+
+    if groups is not None and len(groups) == len(base):
+        stripped = []
+        for s, g in zip(base, groups):
+            g = str(g).strip(_LABEL_SEPS)
+            if g and s.startswith(g) and len(s) > len(g) and s[len(g)] in _LABEL_SEPS:
+                s = s[len(g):].lstrip(_LABEL_SEPS) or s
+            stripped.append(s)
+        base = stripped
 
     out = []
     for s in base:
@@ -893,7 +923,8 @@ def _return_per_image_reliability_figure(
         # long dataset filenames stay legible instead of running off the figure.
         if n <= 60:
             ax.set_xticks(range(n))
-            ax.set_xticklabels(_shorten_labels(ordered['File Name'].astype(str).tolist()),
+            ax.set_xticklabels(_shorten_labels(ordered['File Name'].astype(str).tolist(),
+                                               groups=ordered['Group Name'].astype(str).tolist()),
                                rotation=90, fontsize=7)
         else:
             ax.set_xticks([])
