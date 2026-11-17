@@ -807,9 +807,15 @@ def generate_group_per_image_reliability(
     edge_height_fraction: float = 0.5,
     group_order: list = None,
     group_labels: dict = None,
+    exclusions: dict = None,
 ) -> dict:
     '''
     Generate per-image reliability (caterpillar) plots, one per metric.
+
+    ``exclusions`` ({file name: {'*' or Mean column, ...}}, see
+    waveanalysis.housekeeping.exclusions) marks images the user flagged as
+    unreliable. They stay on the plot, drawn as grey hollow markers with grey
+    tick labels, so it is clear which images were left out of group plots.
 
     Each marker is one image's per-image mean for the metric, with a vertical
     error bar of +/- the within-image StdDev across its bins. Images are blocked
@@ -833,30 +839,37 @@ def generate_group_per_image_reliability(
 
     palette = dict(zip(order, sns.color_palette('colorblind', n_colors=len(order))))
 
-    for param in mean_cols:
-        sd_param = param.replace('Mean', 'StdDev')
+    # (column, figure key, has SD, title prefix, unit, caution level)
+    specs = [(c, c, True, 'Per-image reliability', metric_unit(c), None) for c in mean_cols]
+
+    for param, key, has_sd, title_prefix, unit, caution in specs:
+        sd_param = param.replace('Mean', 'StdDev') if has_sd else None
         try:
             cols = ['Group Name', 'File Name', param]
-            if sd_param in summary_df.columns:
+            if sd_param and sd_param in summary_df.columns:
                 cols.append(sd_param)
             plot_df = summary_df[cols].copy()
             plot_df[param] = pd.to_numeric(plot_df[param], errors='coerce')
-            if sd_param in plot_df.columns:
+            if sd_param and sd_param in plot_df.columns:
                 plot_df[sd_param] = pd.to_numeric(plot_df[sd_param], errors='coerce')
             plot_df = plot_df.dropna(subset=[param])
             if plot_df.empty:
                 raise ValueError('No data to plot')
+            exclusions = exclusions or {}
+            plot_df['_excluded'] = plot_df['File Name'].astype(str).map(
+                lambda f: bool(exclusions.get(f, set()) & {'*', param})
+            )
 
             display_param = relabel_metric_text(param, channel_names, edge_height_fraction)
-            figs[param] = _return_per_image_reliability_figure(
+            figs[key] = _return_per_image_reliability_figure(
                 plot_df,
                 param=param,
-                sd_param=sd_param if sd_param in plot_df.columns else None,
+                sd_param=sd_param if sd_param and sd_param in plot_df.columns else None,
                 order=order,
                 palette=palette,
                 ylabel=display_param,
-                unit=metric_unit(param),
-                title=f'Per-image reliability: {display_param}',
+                unit=unit,
+                title=f'{title_prefix}: {display_param}',
                 dark_plots=dark_plots,
             )
         except ValueError:
@@ -893,19 +906,32 @@ def _return_per_image_reliability_figure(
         apply_dark(fig, ax, dark_plots)
 
         edge_color = 'white' if dark_plots else 'black'
+        excluded_color = '#777777'
         x = 0
         group_spans = []
         for group, block in blocks:
             xs = np.arange(x, x + len(block))
             means = block[param].values
             yerr = block[sd_param].values if sd_param else None
-            ax.errorbar(
-                xs, means, yerr=yerr, fmt='o', markersize=5,
-                color=palette.get(group, edge_color),
-                ecolor=palette.get(group, edge_color),
-                elinewidth=1, capsize=2, markeredgecolor=edge_color,
-                markeredgewidth=0.4, alpha=0.9, label=str(group),
-            )
+            excl = (block['_excluded'].values.astype(bool) if '_excluded' in block.columns
+                    else np.zeros(len(block), dtype=bool))
+            keep = ~excl
+            if keep.any():
+                ax.errorbar(
+                    xs[keep], means[keep], yerr=yerr[keep] if yerr is not None else None,
+                    fmt='o', markersize=5,
+                    color=palette.get(group, edge_color),
+                    ecolor=palette.get(group, edge_color),
+                    elinewidth=1, capsize=2, markeredgecolor=edge_color,
+                    markeredgewidth=0.4, alpha=0.9, label=str(group),
+                )
+            if excl.any():
+                ax.errorbar(
+                    xs[excl], means[excl], yerr=yerr[excl] if yerr is not None else None,
+                    fmt='o', markersize=5, color=excluded_color, ecolor=excluded_color,
+                    markerfacecolor='none', markeredgecolor=excluded_color,
+                    elinewidth=1, capsize=2, alpha=0.6, ls='none',
+                )
             group_spans.append((group, x, x + len(block) - 1))
             x += len(block)
             # divider between group blocks
@@ -926,9 +952,17 @@ def _return_per_image_reliability_figure(
             ax.set_xticklabels(_shorten_labels(ordered['File Name'].astype(str).tolist(),
                                                groups=ordered['Group Name'].astype(str).tolist()),
                                rotation=90, fontsize=7)
+            if '_excluded' in ordered.columns:
+                for tick, ex in zip(ax.get_xticklabels(), ordered['_excluded'].values):
+                    if ex:
+                        tick.set_color(excluded_color)
+                        tick.set_alpha(0.7)
         else:
             ax.set_xticks([])
             ax.set_xlabel(f'Images (n={n}, sorted by mean within group)')
+        n_excl = int(ordered['_excluded'].sum()) if '_excluded' in ordered.columns else 0
+        if n_excl:
+            title = f'{title}\n(grey hollow = excluded from group plots: {n_excl} image(s))'
 
         y = f'{ylabel} ({unit}, mean ± SD)' if (unit and sd_param) else \
             f'{ylabel} (mean ± SD)' if sd_param else \

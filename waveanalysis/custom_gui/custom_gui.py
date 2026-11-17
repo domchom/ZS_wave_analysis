@@ -2126,6 +2126,312 @@ class _GroupOrderDialog(tk.Toplevel):
 
 
 # ---------------------------------------------------------------------------
+# Image exclusions
+# ---------------------------------------------------------------------------
+
+class _ScrollableFrame(ttk.Frame):
+    """A vertically scrolling frame; put children in ``self.inner``."""
+
+    def __init__(self, parent, **kw):
+        super().__init__(parent, **kw)
+        self._canvas = tk.Canvas(self, highlightthickness=0, borderwidth=0)
+        sb = ttk.Scrollbar(self, orient=tk.VERTICAL, command=self._canvas.yview)
+        self._canvas.configure(yscrollcommand=sb.set)
+        self._canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.inner = ttk.Frame(self._canvas)
+        win = self._canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.inner.bind("<Configure>",
+                        lambda _e: self._canvas.configure(scrollregion=self._canvas.bbox("all")))
+        self._canvas.bind("<Configure>", lambda e: self._canvas.itemconfigure(win, width=e.width))
+        # Wheel scrolling only while the pointer is over this frame.
+        self.bind("<Enter>", lambda _e: self.bind_all("<MouseWheel>", self._on_wheel))
+        self.bind("<Leave>", lambda _e: self.unbind_all("<MouseWheel>"))
+
+    def _on_wheel(self, event):
+        if self._canvas.yview() == (0.0, 1.0):
+            return
+        step = -event.delta if abs(event.delta) < 120 else -event.delta // 120
+        self._canvas.yview_scroll(int(step), "units")
+
+
+class _ExclusionsDialog(tk.Toplevel):
+    """Non-modal editor for per-image exclusions used by the Plot Viewer.
+
+    Every image has its own checkbox and a note field for why it was excluded.
+    Tick images, tick "All metrics" or specific metrics, then press
+    "Exclude checked". Changes are saved immediately to
+    ``!excluded_images.json`` in the results folder and ``on_change`` is called
+    so the viewer can regenerate its plots. Notes are saved as you type.
+    """
+
+    _ALL_LABEL = "All metrics"
+    _EXCL_ALL = "#d9534f"
+    _EXCL_SOME = "#e0a030"
+
+    def __init__(self, parent, results_path, summary_df, metric_labels,
+                 metric_lookup, current_metric=None, on_change=None):
+        super().__init__(parent)
+        from waveanalysis.housekeeping import exclusions as ex
+        from waveanalysis.plotting.group_plotting import _shorten_labels
+
+        self._ex = ex
+        self.title("Exclude Images")
+        self.geometry("1050x700")
+        self.minsize(760, 520)
+        self.transient(parent)
+        self.results_path = results_path
+        self.on_change = on_change
+        self.exclusions = ex.load_exclusions(results_path)
+        self.notes = ex.load_notes(results_path)
+        self._notes_job = None
+        self._metric_labels = list(metric_labels)
+        self._metric_lookup = dict(metric_lookup)
+        self._col_to_label = {v: k for k, v in self._metric_lookup.items()}
+
+        rows = summary_df[["File Name", "Group Name"]].astype(str) if summary_df is not None else None
+        self._images = [] if rows is None else list(dict.fromkeys(zip(rows["File Name"], rows["Group Name"])))
+        self._group_of = dict(self._images)
+        short = _shorten_labels([f for f, _ in self._images])
+        self._short = {f: s for (f, _), s in zip(self._images, short)}
+
+        ttk.Label(
+            self, wraplength=1000, justify="left",
+            text=("Tick the images with unreliable data, choose which metrics to exclude them from, "
+                  "then press Exclude checked. Excluded images are left out of the group plots, which "
+                  "update automatically; per-image reliability plots show them greyed out. The summary "
+                  f"CSV is not changed. Exclusions and notes are saved to {ex.EXCLUSIONS_FILENAME}."),
+        ).pack(padx=10, pady=(10, 6), anchor="w")
+
+        top = ttk.Frame(self)
+        top.pack(fill=tk.BOTH, expand=True, padx=10)
+        top.columnconfigure(0, weight=3)
+        top.columnconfigure(1, weight=1)
+        top.rowconfigure(1, weight=1)
+
+        # --- Images: one row per image (checkbox, group, name, status, note) --
+        head = ttk.Frame(top)
+        head.grid(row=0, column=0, sticky="ew", padx=(0, 10), pady=(0, 4))
+        ttk.Button(head, text="Check all shown", command=lambda: self._check_shown(True)).pack(side=tk.LEFT)
+        ttk.Button(head, text="Uncheck all", command=lambda: self._check_shown(False)).pack(side=tk.LEFT, padx=4)
+        self.filter_var = tk.StringVar()
+        self.filter_var.trace_add("write", lambda *_: self._apply_filter())
+        ttk.Entry(head, textvariable=self.filter_var, width=18).pack(side=tk.RIGHT)
+        ttk.Label(head, text="Filter").pack(side=tk.RIGHT, padx=(0, 4))
+
+        img_box = _ScrollableFrame(top)
+        img_box.grid(row=1, column=0, sticky="nsew", padx=(0, 10))
+        grid = img_box.inner
+        grid.columnconfigure(4, weight=1)
+        for col, text in enumerate(("", "Group", "Image", "Status", "Note (why excluded)")):
+            ttk.Label(grid, text=text, font=("TkDefaultFont", 11, "bold")).grid(
+                row=0, column=col, sticky="w", padx=4, pady=(0, 2))
+
+        self._rows = {}
+        for r, (fname, group) in enumerate(self._images, start=1):
+            check = tk.BooleanVar(value=False)
+            note = tk.StringVar(value=self.notes.get(fname, ""))
+            note.trace_add("write", lambda *_a, f=fname, v=note: self._note_changed(f, v))
+            widgets = [
+                ttk.Checkbutton(grid, variable=check),
+                ttk.Label(grid, text=group),
+                ttk.Label(grid, text=self._short[fname]),
+                ttk.Label(grid, text="", width=18),
+                ttk.Entry(grid, textvariable=note),
+            ]
+            for col, w in enumerate(widgets):
+                w.grid(row=r, column=col, sticky="ew" if col == 4 else "w", padx=4, pady=1)
+            # Clicking the name toggles the checkbox too.
+            for w in widgets[1:3]:
+                w.bind("<Button-1>", lambda _e, v=check: v.set(not v.get()))
+            self._rows[fname] = {"check": check, "note": note, "widgets": widgets, "row": r}
+
+        # --- Metrics: checkboxes, "All metrics" overrides the rest ---------
+        ttk.Label(top, text="Exclude checked images from:").grid(row=0, column=1, sticky="w")
+        met_box = _ScrollableFrame(top)
+        met_box.grid(row=1, column=1, sticky="nsew")
+        self.all_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(met_box.inner, text=self._ALL_LABEL, variable=self.all_var,
+                        command=self._sync_metric_state).pack(anchor="w", pady=(0, 4))
+        self._metric_vars = {}
+        self._metric_checks = []
+        for label in self._metric_labels:
+            var = tk.BooleanVar(value=False)
+            cb = ttk.Checkbutton(met_box.inner, text=label, variable=var)
+            cb.pack(anchor="w", padx=(14, 0))
+            self._metric_vars[label] = var
+            self._metric_checks.append(cb)
+        self.set_current_metric(current_metric)
+
+        btns = ttk.Frame(self)
+        btns.pack(fill=tk.X, padx=10, pady=6)
+        ttk.Button(btns, text="Exclude checked", command=self._add).pack(side=tk.LEFT)
+        ttk.Button(btns, text="Un-exclude checked", command=self._unexclude_checked).pack(side=tk.LEFT, padx=4)
+        self.msg = ttk.Label(btns, text="")
+        self.msg.pack(side=tk.LEFT, padx=10)
+
+        # --- Current exclusions ------------------------------------------
+        cur = ttk.LabelFrame(self, text="Current exclusions", padding=4)
+        cur.pack(fill=tk.BOTH, expand=False, padx=10, pady=(0, 6))
+        cols = ("image", "group", "metric", "note")
+        self.ex_tree = ttk.Treeview(cur, columns=cols, show="headings", height=6)
+        for c, w in zip(cols, (180, 90, 260, 380)):
+            self.ex_tree.heading(c, text=c.title())
+            self.ex_tree.column(c, width=w, minwidth=60)
+        esb = ttk.Scrollbar(cur, orient=tk.VERTICAL, command=self.ex_tree.yview)
+        self.ex_tree.configure(yscrollcommand=esb.set)
+        self.ex_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        esb.pack(side=tk.RIGHT, fill=tk.Y)
+
+        bottom = ttk.Frame(self)
+        bottom.pack(fill=tk.X, padx=10, pady=(0, 10))
+        ttk.Button(bottom, text="Remove selected", command=self._remove).pack(side=tk.LEFT)
+        ttk.Button(bottom, text="Clear all", command=self._clear).pack(side=tk.LEFT, padx=4)
+        ttk.Button(bottom, text="Close", command=self._close).pack(side=tk.RIGHT)
+        self.protocol("WM_DELETE_WINDOW", self._close)
+
+        self._refresh_status()
+        self._fill_exclusions()
+
+    # --- metric selection ----------------------------------------------------
+
+    def _sync_metric_state(self):
+        state = ["disabled"] if self.all_var.get() else ["!disabled"]
+        for cb in self._metric_checks:
+            cb.state(state)
+
+    def set_current_metric(self, metric_col):
+        """Pre-tick the metric of the plot currently shown in the viewer."""
+        label = self._col_to_label.get(metric_col) if metric_col else None
+        if label in self._metric_vars:
+            self.all_var.set(False)
+            for lbl, var in self._metric_vars.items():
+                var.set(lbl == label)
+        self._sync_metric_state()
+
+    def _chosen_metrics(self):
+        if self.all_var.get():
+            return [self._ex.ALL_METRICS]
+        return [self._metric_lookup[l] for l, v in self._metric_vars.items() if v.get()]
+
+    # --- image rows ------------------------------------------------------------
+
+    def _checked(self):
+        return [f for f, row in self._rows.items() if row["check"].get()]
+
+    def _check_shown(self, value):
+        for row in self._rows.values():
+            if value and not row["widgets"][0].winfo_ismapped():
+                continue
+            row["check"].set(value)
+
+    def _apply_filter(self):
+        needle = self.filter_var.get().strip().lower()
+        for fname, row in self._rows.items():
+            text = f"{fname} {self._group_of[fname]} {row['note'].get()}".lower()
+            show = not needle or needle in text
+            for w in row["widgets"]:
+                if show:
+                    w.grid()
+                else:
+                    w.grid_remove()
+
+    def _refresh_status(self):
+        for fname, row in self._rows.items():
+            marks = self.exclusions.get(fname, set())
+            status = row["widgets"][3]
+            if self._ex.ALL_METRICS in marks:
+                status.configure(text="excluded: all", foreground=self._EXCL_ALL)
+            elif marks:
+                status.configure(text=f"excluded: {len(marks)} metric(s)", foreground=self._EXCL_SOME)
+            else:
+                status.configure(text="")
+
+    def _note_changed(self, fname, var):
+        self.notes[fname] = var.get()
+        if self._notes_job is not None:
+            self.after_cancel(self._notes_job)
+        self._notes_job = self.after(500, self._save_notes)
+
+    def _save_notes(self):
+        self._notes_job = None
+        self._ex.save_exclusions(self.results_path, self.exclusions, self.notes)
+        self._fill_exclusions()
+
+    def _close(self):
+        if self._notes_job is not None:
+            self.after_cancel(self._notes_job)
+            self._save_notes()
+        self.destroy()
+
+    # --- exclusions table --------------------------------------------------------
+
+    def _metric_display(self, metric):
+        if metric == self._ex.ALL_METRICS:
+            return self._ALL_LABEL
+        return self._col_to_label.get(metric, metric)
+
+    def _fill_exclusions(self):
+        self.ex_tree.delete(*self.ex_tree.get_children(""))
+        self._ex_rows = {}
+        for fname in sorted(self.exclusions, key=_natural_sort_key):
+            for metric in sorted(self.exclusions[fname]):
+                iid = self.ex_tree.insert("", "end", values=(
+                    self._short.get(fname, fname), self._group_of.get(fname, "?"),
+                    self._metric_display(metric), self.notes.get(fname, "")))
+                self._ex_rows[iid] = (fname, metric)
+
+    def _changed(self):
+        self._ex.save_exclusions(self.results_path, self.exclusions, self.notes)
+        self._refresh_status()
+        self._fill_exclusions()
+        if self.on_change:
+            self.on_change(self.exclusions)
+
+    def _add(self):
+        files = self._checked()
+        metrics = self._chosen_metrics()
+        if not files:
+            self.msg.configure(text="Tick at least one image.", foreground="red")
+            return
+        if not metrics:
+            self.msg.configure(text="Tick 'All metrics' or one or more metrics.", foreground="red")
+            return
+        for f in files:
+            for m in metrics:
+                self._ex.add_exclusion(self.exclusions, f, m)
+            self._rows[f]["check"].set(False)
+        what = self._ALL_LABEL.lower() if metrics == [self._ex.ALL_METRICS] else f"{len(metrics)} metric(s)"
+        self.msg.configure(text=f"Excluded {len(files)} image(s) from {what}.", foreground="green")
+        self._changed()
+
+    def _unexclude_checked(self):
+        files = [f for f in self._checked() if f in self.exclusions]
+        if not files:
+            self.msg.configure(text="None of the ticked images are excluded.", foreground="red")
+            return
+        for f in files:
+            self.exclusions.pop(f, None)
+            self._rows[f]["check"].set(False)
+        self.msg.configure(text=f"Restored {len(files)} image(s).", foreground="green")
+        self._changed()
+
+    def _remove(self):
+        for iid in self.ex_tree.selection():
+            fname, metric = self._ex_rows[iid]
+            self._ex.remove_exclusion(self.exclusions, fname, metric)
+        self.msg.configure(text="", foreground="")
+        self._changed()
+
+    def _clear(self):
+        if self.exclusions and messagebox.askyesno(
+                "Clear exclusions", "Remove all exclusions for this results folder? Notes are kept.",
+                parent=self):
+            self.exclusions = {}
+            self._changed()
+
+
+# ---------------------------------------------------------------------------
 # Plot viewer
 # ---------------------------------------------------------------------------
 
@@ -2142,6 +2448,12 @@ class _PlotViewer(tk.Toplevel):
         self._metric_labels = []
         self._metric_lookup = {}
         self._load_summary_metrics()
+        from waveanalysis.housekeeping.exclusions import load_exclusions
+        self._exclusions = load_exclusions(results_path)
+        self._exclusions_dialog = None
+        self._regen_job = None
+        from waveanalysis.data_workflows.regenerate_group_plots import effective_settings
+        self._settings = effective_settings(results_path, self._fallback_channel_names(parent))
 
         self.image_files = self._scan_image_files()
 
@@ -2179,12 +2491,17 @@ class _PlotViewer(tk.Toplevel):
         ttk.Button(nav, text="Next >", command=self._next).pack(side=tk.LEFT, padx=4)
         ttk.Button(nav, text="Group Comparison", command=self._make_group_comparison).pack(side=tk.LEFT, padx=(0, 4))
         # Stats options for the group comparison plots (see _make_group_comparison).
-        self.compare_stats_var = tk.BooleanVar(value=True)
+        self.compare_stats_var = tk.BooleanVar(value=bool(self._settings.get("add_stats", True)))
         ttk.Checkbutton(nav, variable=self.compare_stats_var, text="Stats").pack(side=tk.LEFT)
-        self.compare_test_var = tk.StringVar(value="Non-parametric")
+        self.compare_test_var = tk.StringVar(
+            value="Parametric" if self._settings.get("stats_test") == "parametric" else "Non-parametric")
         ttk.Combobox(nav, textvariable=self.compare_test_var, state="readonly", width=15,
                      values=["Non-parametric", "Parametric"]).pack(side=tk.LEFT, padx=(2, 8))
         ttk.Button(nav, text="Group Correlations", command=self._make_group_correlations).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(nav, text="Exclude Images…", command=self._open_exclusions).pack(side=tk.LEFT, padx=(0, 4))
+        self.exclusions_label = ttk.Label(nav, text="")
+        self.exclusions_label.pack(side=tk.LEFT, padx=(0, 4))
+        self._update_exclusions_label()
         self.count_label = ttk.Label(nav, text=f"{len(self.image_files)} plots")
         self.count_label.pack(side=tk.RIGHT)
         self.file_label = ttk.Label(nav, text="", wraplength=650, anchor="w")
@@ -2411,7 +2728,7 @@ class _PlotViewer(tk.Toplevel):
         y_col = self._metric_lookup[y_label]
         try:
             fig = pt.generate_group_metric_scatter(
-                summary_df=self._summary_df,
+                summary_df=self._filtered_summary(self._summary_df),
                 x_param=x_col,
                 y_param=y_col,
                 dark_plots=self.scatter_dark_var.get(),
@@ -2437,7 +2754,7 @@ class _PlotViewer(tk.Toplevel):
             if not csv_files:
                 raise ValueError("No summary CSV found.")
 
-            summary_df = pd.read_csv(sorted(csv_files)[-1])
+            summary_df = self._filtered_summary(pd.read_csv(sorted(csv_files)[-1]))
             if 'Group Name' not in summary_df.columns:
                 raise ValueError("Summary has no 'Group Name' column to compare.")
 
@@ -2448,29 +2765,38 @@ class _PlotViewer(tk.Toplevel):
             if len(present_groups) < 2:
                 raise ValueError("At least two groups are required for a comparison.")
 
-            dialog = _GroupOrderDialog(self, present_groups)
+            saved_order = self._settings.get("group_order") or []
+            ordered = [g for g in saved_order if g in present_groups]
+            ordered += [g for g in present_groups if g not in ordered]
+            dialog = _GroupOrderDialog(self, ordered,
+                                       initial_labels=self._settings.get("group_labels") or {})
             if dialog.result is None:
                 return
             order, labels = dialog.result
 
             stats_test = ('parametric' if self.compare_test_var.get().startswith('Parametric')
                           else 'nonparametric')
-            log_params = {'Plotting errors': []}
-            figs = pt.generate_group_comparison(
-                summary_df=summary_df,
-                log_params=log_params,
-                dark_plots=self.default_dark_plots,
-                group_order=order,
-                group_labels=labels,
-                add_stats=self.compare_stats_var.get(),
-                stats_test=stats_test,
-            )
-            if not figs:
+            # Remember these so automatic regeneration after exclusions keeps them.
+            from waveanalysis.data_workflows.regenerate_group_plots import save_viewer_settings
+            labels = {**{k: v for k, v in (self._settings.get("group_labels") or {}).items()
+                         if k not in order}, **labels}
+            save_viewer_settings(self.results_path, group_order=order, group_labels=labels,
+                                 add_stats=self.compare_stats_var.get(), stats_test=stats_test)
+            self._settings.update(group_order=order, group_labels=labels,
+                                  add_stats=self.compare_stats_var.get(), stats_test=stats_test)
+            # Re-make every group-level plot (comparison, quality, reliability,
+            # correlations) so they all share the new order, names and stats.
+            from waveanalysis.data_workflows.regenerate_group_plots import regenerate_group_plots
+            self.configure(cursor="watch")
+            self.update_idletasks()
+            try:
+                written = regenerate_group_plots(self.results_path, self._summary_df,
+                                                 self._exclusions, self._settings)
+            finally:
+                self.configure(cursor="")
+            if not written.get("group_comparison_graphs"):
                 raise ValueError("No metrics had data to compare.")
-
             out_dir = os.path.join(self.results_path, "group_comparison_graphs")
-            os.makedirs(out_dir, exist_ok=True)
-            hf.save_plots(figs, out_dir, group_by_metric=True)
 
             first_path = None
             for root, _dirs, files in os.walk(out_dir):
@@ -2495,10 +2821,12 @@ class _PlotViewer(tk.Toplevel):
             if not csv_files:
                 raise ValueError("No summary CSV found.")
 
-            summary_df = pd.read_csv(sorted(csv_files)[-1])
+            summary_df = self._filtered_summary(pd.read_csv(sorted(csv_files)[-1]))
             figs = pt.generate_group_metric_correlations(
                 summary_df=summary_df,
                 dark_plots=self.default_dark_plots,
+                channel_names=self._settings.get("channel_names"),
+                edge_height_fraction=self._settings.get("edge_height_fraction"),
             )
 
             out_dir = os.path.join(self.results_path, "group_metric_correlations")
@@ -2514,15 +2842,108 @@ class _PlotViewer(tk.Toplevel):
         except Exception as e:
             messagebox.showerror("Group Correlations", f"Could not create group correlations:\n{e}")
 
+    # --- exclusions ---------------------------------------------------------
+
+    def _filtered_summary(self, summary_df):
+        from waveanalysis.housekeeping.exclusions import apply_exclusions
+        return apply_exclusions(summary_df, self._exclusions)
+
+    def _update_exclusions_label(self):
+        from waveanalysis.housekeeping.exclusions import ALL_METRICS
+        if not self._exclusions:
+            self.exclusions_label.configure(text="")
+            return
+        n_all = sum(1 for m in self._exclusions.values() if ALL_METRICS in m)
+        n_partial = len(self._exclusions) - n_all
+        parts = []
+        if n_all:
+            parts.append(f"{n_all} image(s)")
+        if n_partial:
+            parts.append(f"{n_partial} partial")
+        self.exclusions_label.configure(text="Excluded: " + ", ".join(parts), foreground="#e0a030")
+
+    def _on_exclusions_changed(self, exclusions):
+        self._exclusions = {k: set(v) for k, v in exclusions.items()}
+        self._update_exclusions_label()
+        # Debounce: several quick edits trigger one regeneration.
+        if self._regen_job is not None:
+            self.after_cancel(self._regen_job)
+        self.exclusions_label.configure(text="Updating plots…", foreground="#e0a030")
+        self._regen_job = self.after(700, self._regenerate_after_exclusions)
+
+    @staticmethod
+    def _fallback_channel_names(parent):
+        try:
+            names = [parent.vars[f"Ch{i}_name"].get() for i in range(1, 5)]
+            return names if any(n.strip() for n in names) else None
+        except Exception:
+            return None
+
+    def _regenerate_after_exclusions(self):
+        self._regen_job = None
+        if self._summary_df is None:
+            return
+        from waveanalysis.data_workflows.regenerate_group_plots import regenerate_group_plots
+        widgets = [self] + ([self._exclusions_dialog] if self._exclusions_dialog is not None
+                            and self._exclusions_dialog.winfo_exists() else [])
+        for w in widgets:
+            w.configure(cursor="watch")
+        self.update_idletasks()
+        try:
+            regenerate_group_plots(self.results_path, self._summary_df, self._exclusions, self._settings)
+        except Exception as e:
+            messagebox.showerror("Exclude Images", f"Could not regenerate plots:\n{e}", parent=self)
+        finally:
+            for w in widgets:
+                if w.winfo_exists():
+                    w.configure(cursor="")
+        current = self.image_files[self.current_index] if self.image_files else None
+        self._show_generated_plot(current)
+        self._update_exclusions_label()
+        if self._exclusions:
+            self.exclusions_label.configure(
+                text=self.exclusions_label.cget("text") + " · plots updated")
+
+    def _current_metric_col(self):
+        """Summary column for the plot being shown, if it is a per-metric plot."""
+        if not self.image_files:
+            return None
+        import waveanalysis.housekeeping.housekeeping_functions as hf
+        stem = os.path.splitext(os.path.basename(self.image_files[self.current_index]))[0]
+        stem = stem.removesuffix(" with stats")
+        for col in self._metric_lookup.values():
+            if hf.sanitize_filename(col) == stem:
+                return col
+        return None
+
+    def _open_exclusions(self):
+        if self._summary_df is None or 'File Name' not in self._summary_df.columns:
+            messagebox.showerror("Exclude Images", "No summary CSV with a 'File Name' column was found.",
+                                 parent=self)
+            return
+        dlg = self._exclusions_dialog
+        if dlg is not None and dlg.winfo_exists():
+            dlg.set_current_metric(self._current_metric_col())
+            dlg.lift()
+            dlg.focus_set()
+            return
+        self._exclusions_dialog = _ExclusionsDialog(
+            self, self.results_path, self._summary_df, self._metric_labels, self._metric_lookup,
+            current_metric=self._current_metric_col(), on_change=self._on_exclusions_changed,
+        )
+
     def _show_generated_plot(self, output_path):
         self.image_files = self._scan_image_files()
         self.tree.delete(*self.tree.get_children(""))
         self._populate_tree()
         self.count_label.configure(text=f"{len(self.image_files)} plots")
+        if not self.image_files:
+            self._show_empty()
+            return
         try:
             idx = self.image_files.index(output_path)
         except ValueError:
-            idx = len(self.image_files) - 1
+            idx = min(self.current_index, len(self.image_files) - 1)
         self._show_image(idx)
 
 
