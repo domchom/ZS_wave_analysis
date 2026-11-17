@@ -841,6 +841,15 @@ def generate_group_per_image_reliability(
 
     # (column, figure key, has SD, title prefix, unit, caution level)
     specs = [(c, c, True, 'Per-image reliability', metric_unit(c), None) for c in mean_cols]
+    # Detection-failure and coverage columns are one number per image (no
+    # within-image spread), but plotting them per image shows *which* images
+    # failed detection or are under-sampled. Saved as '<column> per image'.
+    for c in summary_df.columns:
+        if _DETECTION_FAILURE_KEY in c:
+            specs.append((c, f'{c} per image', False, 'Per-image detection failure', '%',
+                          _DETECTION_CAUTION_PCNT))
+    if 'Num Bins' in summary_df.columns:
+        specs.append(('Num Bins', 'Num Bins per image', False, 'Per-image coverage', '', None))
 
     for param, key, has_sd, title_prefix, unit, caution in specs:
         sd_param = param.replace('Mean', 'StdDev') if has_sd else None
@@ -860,7 +869,8 @@ def generate_group_per_image_reliability(
                 lambda f: bool(exclusions.get(f, set()) & {'*', param})
             )
 
-            display_param = relabel_metric_text(param, channel_names, edge_height_fraction)
+            display_param = ('Bins per image' if param == 'Num Bins'
+                             else relabel_metric_text(param, channel_names, edge_height_fraction))
             figs[key] = _return_per_image_reliability_figure(
                 plot_df,
                 param=param,
@@ -871,6 +881,7 @@ def generate_group_per_image_reliability(
                 unit=unit,
                 title=f'{title_prefix}: {display_param}',
                 dark_plots=dark_plots,
+                caution_level=caution,
             )
         except ValueError:
             log_params.setdefault('Plotting errors', []).append(
@@ -889,6 +900,7 @@ def _return_per_image_reliability_figure(
     title: str,
     unit: str = '',
     dark_plots: bool = False,
+    caution_level: float = None,
 ) -> plt.Figure:
     # Lay images out left-to-right: grouped by group order, sorted by mean within
     # each group so each block reads as a rising "caterpillar".
@@ -968,6 +980,14 @@ def _return_per_image_reliability_figure(
             f'{ylabel} (mean ± SD)' if sd_param else \
             f'{ylabel} ({unit})' if unit else ylabel
         ax.set_ylabel(y)
+        if caution_level is not None:
+            top = max(ax.get_ylim()[1], caution_level * 1.05)
+            ax.set_ylim(top=top)
+            ax.axhspan(caution_level, top, color='red', alpha=0.08, zorder=0)
+            ax.axhline(caution_level, color='red', alpha=0.45, lw=1, ls='--')
+            ax.text(0.995, caution_level, f'caution: >{caution_level:.0f}% undetected',
+                    transform=ax.get_yaxis_transform(), ha='right', va='bottom',
+                    fontsize=7, color='#d9534f')
         # extra pad so the title clears the centered group labels above each block
         ax.set_title(title, fontsize=10, pad=22)
         ax.grid(True, axis='y', alpha=0.25)
