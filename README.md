@@ -125,6 +125,17 @@ You can also install this package into an existing virtual environment, for exam
 5) Install this repo with `pip install waveAnalysis`
 6) Launch the gui with `python -m waveanalysis` 
 
+### macOS app (optional)
+
+To launch from the Dock, Finder or Spotlight instead of a terminal, build a small `Wave Analysis.app` from a clone of this repo, using the environment you run the GUI in:
+
+```bash
+conda activate myenv
+python scripts/build_mac_app.py --install   # builds dist/Wave Analysis.app and copies it to ~/Applications
+```
+
+The app runs `python -m waveanalysis` with that environment's Python and writes its output to `~/Library/Logs/WaveAnalysis.log`. Rebuild it if you move the repo or switch environments.
+
 
 ## Using the GUI
 

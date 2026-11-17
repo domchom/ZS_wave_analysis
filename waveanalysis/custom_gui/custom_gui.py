@@ -384,10 +384,75 @@ class _GUIBase(_TkBase):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        # First thing after Tk starts: on macOS, creating Tk swaps the Dock icon
+        # to the generic Python one until an icon is set.
+        self._set_app_icon()
         self._theme = _load_config().get("theme", "light")
         if self._theme not in ("light", "dark"):
             self._theme = "light"
         _apply_retro_theme(self, self._theme)
+
+    # Pre-rendered icon PNG, so the icon can be set instantly at startup instead
+    # of after generating the Turing pattern (~0.5 s warm, longer on a cold
+    # launch). The .app bundle points WAVEANALYSIS_ICON at its own copy; other
+    # launches render once and cache it here.
+    _ICON_CACHE = os.path.join(os.path.expanduser("~"), "Library", "Caches",
+                               "waveanalysis", "app_icon_v2.png")
+
+    def _set_app_icon(self):
+        """Use the Turing-pattern logo as the window / macOS Dock icon instead
+        of the generic Python icon. Silently skipped if it can't be made."""
+        try:
+            path = None
+            for cand in (os.environ.get("WAVEANALYSIS_ICON"), self._ICON_CACHE):
+                if cand and os.path.isfile(cand):
+                    path = cand
+                    break
+            if path is None:
+                icon = self._compose_app_icon(self._turing_logo_base(), 512)
+                if icon is None:
+                    return
+                os.makedirs(os.path.dirname(self._ICON_CACHE), exist_ok=True)
+                icon.save(self._ICON_CACHE)
+                path = self._ICON_CACHE
+            # Tk 8.6 reads PNG natively; no PIL needed on the fast path.
+            # Keep a reference so Tk doesn't lose the image to garbage collection.
+            self._app_icons = [tk.PhotoImage(master=self, file=path)]
+            self.iconphoto(True, *self._app_icons)
+        except Exception:
+            pass
+
+    @classmethod
+    def _compose_app_icon(cls, base, size):
+        """macOS-style app icon (PIL RGBA), or None: the circular logo on a
+        dark rounded-square tile. Filling the standard tile shape keeps macOS
+        from putting the icon on its own grey plate, so the bundle icon and the
+        icon the running app sets look identical."""
+        if not base:
+            return None
+        from PIL import Image, ImageDraw
+        ss = size * 2  # supersample for smooth edges
+        # Apple's grid: an 824/1024 tile centred on the canvas, ~22.5% corners.
+        tile = int(ss * 824 / 1024)
+        off = (ss - tile) // 2
+        radius = int(tile * 0.225)
+        icon = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
+        ImageDraw.Draw(icon).rounded_rectangle(
+            (off, off, off + tile - 1, off + tile - 1), radius=radius, fill=(38, 38, 40, 255))
+
+        disc = int(tile * 0.84)
+        stroke = max(int(disc * 0.045), 1)
+        inner = disc - 2 * stroke
+        ring = Image.new("RGBA", (disc, disc), cls._LOGO_GAP + (255,))
+        pat = base.resize((inner, inner), Image.LANCZOS).convert("RGBA")
+        pat_mask = Image.new("L", (inner, inner), 0)
+        ImageDraw.Draw(pat_mask).ellipse((0, 0, inner - 1, inner - 1), fill=255)
+        ring.paste(pat, (stroke, stroke), pat_mask)
+        disc_mask = Image.new("L", (disc, disc), 0)
+        ImageDraw.Draw(disc_mask).ellipse((0, 0, disc - 1, disc - 1), fill=255)
+        d_off = (ss - disc) // 2
+        icon.paste(ring, (d_off, d_off), disc_mask)
+        return icon.resize((size, size), Image.LANCZOS)
 
     # ---- 80s Apple header banner ----
 
@@ -3584,3 +3649,13 @@ class _InfoPanel(tk.Toplevel):
                     txt.image_create(tk.END, image=photo)
                     txt.insert(tk.END, "\n", "img")
         txt.configure(state="disabled")
+
+
+def app_icon_image(size: int = 1024):
+    """The app icon as a PIL RGBA image (no Tk window needed), or None if
+    numpy/scipy/PIL are unavailable. Used to build the macOS .app icon."""
+    import types
+    holder = types.SimpleNamespace(_APPLE_STRIPES=_GUIBase._APPLE_STRIPES,
+                                   _LOGO_GAP=_GUIBase._LOGO_GAP)
+    base = _GUIBase._turing_logo_base(holder)
+    return _GUIBase._compose_app_icon(base, size)
