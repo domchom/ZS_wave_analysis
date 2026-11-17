@@ -88,6 +88,24 @@ def summarize_image(
 
     return im_measurements, stats_by_parameter
 
+def _calc_circular_stats(angles: np.ndarray) -> tuple:
+    '''
+    Calculate the circular mean, circular median, and circular standard deviation of angles (radians).
+    '''
+    angles = np.asarray(angles, dtype=float)
+    angles = angles[np.isfinite(angles)]
+    if angles.size == 0:
+        return np.nan, np.nan, np.nan
+
+    mean_vector = np.mean(np.exp(1j * angles))
+    circ_mean = np.angle(mean_vector)
+    circ_std = np.sqrt(-2 * np.log(max(np.abs(mean_vector), 1e-12)))
+    # circular median: the sample angle with the smallest summed angular distance to all others
+    angular_dists = np.abs(np.angle(np.exp(1j * (angles[:, None] - angles[None, :]))))
+    circ_median = angles[np.argmin(angular_dists.sum(axis=1))]
+
+    return circ_mean, circ_median, circ_std
+
 def _add_stats_for_parameter(
     measurements: np.ndarray,
     measurement_name: str,
@@ -109,9 +127,13 @@ def _add_stats_for_parameter(
     stats_rows = []
 
     def calculate_statistics(measurements_subset, channel_label):
-        meas_mean = np.nanmean(measurements_subset)
-        meas_median = np.nanmedian(measurements_subset)
-        meas_std = np.nanstd(measurements_subset)
+        if measurement_name == 'Phase Lag':
+            # phase lags are angles, so use circular statistics to handle the wrap at ±pi
+            meas_mean, meas_median, meas_std = _calc_circular_stats(measurements_subset)
+        else:
+            meas_mean = np.nanmean(measurements_subset)
+            meas_median = np.nanmedian(measurements_subset)
+            meas_std = np.nanstd(measurements_subset)
         n_valid = int(np.sum(np.isfinite(measurements_subset)))
         meas_sem = meas_std / np.sqrt(n_valid) if n_valid > 0 else np.nan
         if isinstance(measurements_subset, np.ndarray):

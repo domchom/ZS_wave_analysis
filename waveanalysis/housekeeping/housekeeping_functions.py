@@ -93,6 +93,10 @@ def categorize_metric(metric_name: str) -> str:
     # (checked before shift/diff so 'Rise minus Fall Duration' lands here).
     if 'duration' in name:
         return 'Landmark'
+    # Phase lag vs the cell average and its phase-locking value (checked before
+    # 'shift' so these don't land in Channel_Shifts)
+    if 'phase lag' in name or 'plv' in name:
+        return 'Phase_Lag'
     # Edge-vs-apex comparisons: rising/falling-edge shift minus the peak shift
     if 'diff' in name:
         return 'Edge_vs_Peak_Shifts'

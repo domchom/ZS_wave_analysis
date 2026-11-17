@@ -1440,7 +1440,7 @@ class _GUIBase(_TkBase):
                               "plot_metric_correlations",
                               "plot_indv_ACFs", "plot_indv_CCFs", "plot_indv_peaks",
                               "plot_heatmaps", "plot_landmark_shifts", "plot_indv_landmark_shifts",
-                              "plot_fts", "dark_plots", "group_stats", "group_stats_test")
+                              "plot_fts", "calc_phase_lag", "dark_plots", "group_stats", "group_stats_test")
                     if k in self._resolved_params
                 }
             errs = self._validate_inputs()
@@ -1503,6 +1503,7 @@ class BaseGUI(_GUIBase):
             "plot_landmark_shifts": tk.BooleanVar(value=False),
             "plot_indv_landmark_shifts": tk.BooleanVar(value=False),
             "plot_fts": tk.BooleanVar(value=False),
+            "calc_phase_lag": tk.BooleanVar(value=True),
             "dark_plots": tk.BooleanVar(value=True),
             "group_stats": tk.BooleanVar(value=True),
             "group_stats_test": tk.StringVar(value="nonparametric"),
@@ -1594,6 +1595,7 @@ class BaseGUI(_GUIBase):
         self._add_check(pl, 0, 4, self.vars["dark_plots"], "Dark plots")
         self._add_check(pl, 1, 4, self.vars["plot_heatmaps"], "Heatmaps")
         self._add_check(pl, 2, 4, self.vars["plot_fts"], "Fourier transforms")
+        self._add_check(pl, 3, 4, self.vars["calc_phase_lag"], "Phase lag / PLV")
         self._add_check(pl, 4, 0, self.vars["plot_landmark_shifts"], "Summary landmark")
         self._add_check(pl, 3, 2, self.vars["plot_indv_landmark_shifts"], "Indv landmark")
         self._build_group_stats_controls(pl, 5)
@@ -1795,6 +1797,7 @@ class KymographGUI(_GUIBase):
             "plot_landmark_shifts": tk.BooleanVar(value=False),
             "plot_indv_landmark_shifts": tk.BooleanVar(value=False),
             "plot_fts": tk.BooleanVar(value=False),
+            "calc_phase_lag": tk.BooleanVar(value=True),
             "dark_plots": tk.BooleanVar(value=False),
             "group_stats": tk.BooleanVar(value=True),
             "group_stats_test": tk.StringVar(value="nonparametric"),
@@ -1884,6 +1887,7 @@ class KymographGUI(_GUIBase):
         self._add_check(pl, 0, 4, self.vars["dark_plots"], "Dark plots")
         self._add_check(pl, 1, 4, self.vars["plot_heatmaps"], "Heatmaps")
         self._add_check(pl, 2, 4, self.vars["plot_fts"], "Fourier transforms")
+        self._add_check(pl, 3, 4, self.vars["calc_phase_lag"], "Phase lag / PLV")
         self._add_check(pl, 4, 0, self.vars["plot_landmark_shifts"], "Summary landmark")
         self._add_check(pl, 3, 2, self.vars["plot_indv_landmark_shifts"], "Indv landmark")
         self._build_group_stats_controls(pl, 5)

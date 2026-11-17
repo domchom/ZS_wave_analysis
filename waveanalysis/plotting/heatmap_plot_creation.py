@@ -21,7 +21,26 @@ def _channel_metric_labels(edge_height_fraction: float) -> dict:
         'Rise Duration':    f'Rise duration, {pct} to apex (s)',
         'Fall Duration':    f'Fall duration, apex to {pct} (s)',
         'Rise minus Fall Duration': 'Rise duration minus fall duration (s)',
+    'Phase Lag':    'Phase lag vs cell average (rad, + = ahead)',
+    'PLV':          'Phase-locking value (lag reliability)',
     }
+
+# Metrics drawn on a fixed scale with their own colormap instead of the data
+# range + inferno: phase lag is an angle (cyclic map so -pi and +pi match), and
+# PLV is bounded 0-1.
+_FIXED_METRIC_SCALES = {
+    'Phase Lag': ('twilight_shifted', -np.pi, np.pi),
+    'PLV':       ('hot', 0.0, 1.0),
+}
+
+def _metric_scale(metric_name: str, data: np.ndarray) -> tuple:
+    '''Return (cmap_name, vmin, vmax) for a metric's heatmap.'''
+    if metric_name in _FIXED_METRIC_SCALES:
+        return _FIXED_METRIC_SCALES[metric_name]
+    valid = data[np.isfinite(data)]
+    vmin = float(np.min(valid)) if valid.size > 0 else 0.0
+    vmax = float(np.max(valid)) if valid.size > 0 else 1.0
+    return 'inferno', vmin, vmax
 
 # Per channel-combo metrics: key in img_metrics -> colorbar label
 def _combo_metric_labels(edge_height_fraction: float) -> dict:
@@ -89,9 +108,7 @@ def plot_metric_heatmaps_workflow(
         if metric_name not in img_metrics:
             continue
         data = img_metrics[metric_name]
-        valid_all = data[np.isfinite(data)]
-        vmin = float(np.min(valid_all)) if valid_all.size > 0 else 0.0
-        vmax = float(np.max(valid_all)) if valid_all.size > 0 else 1.0
+        cmap_name, vmin, vmax = _metric_scale(metric_name, data)
 
         panels = [
             (data[ch], bg_images[ch], get_channel_name(channel_names, ch))
@@ -110,7 +127,8 @@ def plot_metric_heatmaps_workflow(
             pixel_size=pixel_size,
             pixel_unit=pixel_unit,
             dark_plots=dark_plots,
-            show_bin_ids=False # Ensure other metrics don't have lines
+            show_bin_ids=False, # Ensure other metrics don't have lines
+            cmap_name=cmap_name,
         )
 
     # --- 3. PER-COMBO METRICS ---
@@ -188,9 +206,7 @@ def plot_metric_heatmaps_kymo_workflow(
         if metric_name not in img_metrics:
             continue
         data = img_metrics[metric_name]
-        valid_all = data[np.isfinite(data)]
-        vmin = float(np.min(valid_all)) if valid_all.size > 0 else 0.0
-        vmax = float(np.max(valid_all)) if valid_all.size > 0 else 1.0
+        cmap_name, vmin, vmax = _metric_scale(metric_name, data)
 
         panels = [
             (data[ch], image_array[ch], get_channel_name(channel_names, ch))
@@ -203,6 +219,7 @@ def plot_metric_heatmaps_kymo_workflow(
             metric_title=metric_name, cbar_label=cbar_label,
             pixel_size=pixel_size, pixel_unit=pixel_unit,
             dark_plots=dark_plots, show_bin_ids=False,
+            cmap_name=cmap_name,
         )
 
     # --- 3. PER-COMBO METRICS ---
@@ -245,6 +262,7 @@ def _return_kymo_metric_figure(
     pixel_unit: str,
     dark_plots: bool,
     show_bin_ids: bool = False,
+    cmap_name: str = 'inferno',
 ) -> plt.Figure:
     """Render a 1-D colour strip overlaid on kymograph background(s)."""
     n_panels = len(panels)
@@ -256,7 +274,7 @@ def _return_kymo_metric_figure(
     hist_h  = 1.4
     figsize = (n_panels * panel_w + 1.4, panel_h + hist_h)
 
-    cmap = plt.cm.inferno.copy()
+    cmap = plt.get_cmap(cmap_name).copy()
     cmap.set_bad(alpha=0)
 
     with style_context(dark_plots):
@@ -279,7 +297,7 @@ def _return_kymo_metric_figure(
                 pixel_size=pixel_size, pixel_unit=pixel_unit,
                 show_bin_ids=show_bin_ids,
             )
-            _draw_hist_panel(ax=ax_d, values=values, vmin=vmin, vmax=vmax, cbar_label=cbar_label)
+            _draw_hist_panel(ax=ax_d, values=values, vmin=vmin, vmax=vmax, cbar_label=cbar_label, cmap=cmap)
 
         cbar = fig.colorbar(last_im, ax=hmap_axes, fraction=0.03, pad=0.02)
         cbar.set_label(cbar_label)
@@ -363,6 +381,7 @@ def _return_metric_figure(
     pixel_unit: str,
     dark_plots: bool,
     show_bin_ids: bool = False,
+    cmap_name: str = 'inferno',
 ) -> plt.Figure:
     n_panels  = len(panels)
     height_px, width_px = panels[0][1].shape
@@ -373,7 +392,7 @@ def _return_metric_figure(
     hist_h   = 1.4
     figsize  = (n_panels * panel_w + 1.4, panel_h + hist_h)
 
-    cmap = plt.cm.inferno.copy()
+    cmap = plt.get_cmap(cmap_name).copy()
     cmap.set_bad(alpha=0)
 
     with style_context(dark_plots):
@@ -411,6 +430,7 @@ def _return_metric_figure(
                 vmin=vmin,
                 vmax=vmax,
                 cbar_label=cbar_label,
+                cmap=cmap,
             )
 
         cbar = fig.colorbar(last_im, ax=hmap_axes, fraction=0.03, pad=0.02)
@@ -515,7 +535,7 @@ def _draw_heatmap_panel(
     return im
 
 
-def _draw_hist_panel(ax, values, vmin, vmax, cbar_label):
+def _draw_hist_panel(ax, values, vmin, vmax, cbar_label, cmap=plt.cm.inferno):
     valid   = values[np.isfinite(values)]
     valid_n = valid.size
     total_n = values.size
@@ -526,7 +546,7 @@ def _draw_hist_panel(ax, values, vmin, vmax, cbar_label):
         norm_range = vmax - vmin if vmax > vmin else 1.0
         bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
         for patch, bc in zip(patches, bin_centers):
-            patch.set_facecolor(plt.cm.inferno((bc - vmin) / norm_range))
+            patch.set_facecolor(cmap((bc - vmin) / norm_range))
     else:
         ax.text(0.5, 0.5, 'insufficient data', transform=ax.transAxes, ha='center', va='center', fontsize=7)
     ax.set_xlabel(cbar_label, fontsize=7)

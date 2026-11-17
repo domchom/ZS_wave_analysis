@@ -5,6 +5,7 @@ from .rolling_plot_creation import plot_rolling_summary
 from .heatmap_plot_creation import plot_metric_heatmaps_workflow, plot_metric_heatmaps_kymo_workflow
 from .fft_plot_creation import plot_fft_workflow
 from .correlation_plot_creation import plot_metric_correlation_workflow
+from .phase_lag_plot_creation import plot_phase_lag_workflow
 
 __all__ = [
     "plot_indv_peak_workflow",
@@ -30,4 +31,5 @@ __all__ = [
     "plot_metric_heatmaps_workflow",
     "plot_metric_heatmaps_kymo_workflow",
     "plot_metric_correlation_workflow",
+    "plot_phase_lag_workflow",
 ]

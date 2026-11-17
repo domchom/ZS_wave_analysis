@@ -193,6 +193,13 @@ def combined_workflow(
                     # with open(f'/Users/domchom/Desktop/{file_name}_indv_ccfs.pkl', 'wb') as f:
                     #    pickle.dump(indv_ccfs, f)
 
+                # Phase lag of each bin vs the cell average and its phase-locking value (PLV).
+                # Computed while periods are still in frames.
+                if plot_flags.get("calc_phase_lag", False):
+                    indv_phase_lags, indv_plvs = sp.calc_indv_phase_lag_workflow(
+                        bin_values=bin_values, indv_periods=indv_periods, img_props=img_props
+                    )
+
                 # Per-channel within-peak edge durations (rise/fall halves of each peak)
                 indv_edge_times = sp.calc_indv_edge_times_workflow(bin_values=bin_values, img_props=img_props)
 
@@ -234,6 +241,11 @@ def combined_workflow(
                                 'Max Falling Slope': indv_max_falling_slopes,
                                 'Rising/Falling Slope Ratio': indv_max_slope_ratios
                                 }
+
+                # phase lag (radians, + = ahead of the cell average) and its PLV (0-1)
+                if plot_flags.get("calc_phase_lag", False):
+                    img_metrics['Phase Lag'] = indv_phase_lags
+                    img_metrics['PLV'] = indv_plvs
                 
                 # add shifts to the dictionary if there are multiple channels
                 if img_props['num_channels'] > 1:
@@ -293,6 +305,15 @@ def combined_workflow(
                         dark_plots=plot_flags["dark_plots"]
                     )
                     hf.save_plots(corr_figs, im_save_path)
+
+                # plot the phase lag / PLV maps and polar summary
+                if plot_flags.get("calc_phase_lag", False):
+                    phase_lag_figs = pt.plot_phase_lag_workflow(
+                        img_metrics=img_metrics,
+                        img_props=img_props,
+                        dark_plots=plot_flags["dark_plots"]
+                    )
+                    hf.save_plots(phase_lag_figs, im_save_path)
 
                 # plot spatial metric heatmaps
                 if plot_flags["plot_heatmaps"]:
