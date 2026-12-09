@@ -689,6 +689,42 @@ class _GUIBase(_TkBase):
         lbl.grid(row=row, column=col + 1, padx=(2, 8), pady=1, sticky="w")
         return cb, lbl
 
+    def _build_roi_controls(self, parent, row):
+        """ROI crop: on/off, the min box overlap, and the ROI drawing window."""
+        self._add_check(parent, row, 0, self.vars["use_roi"], "Crop to ROI")
+        ttk.Button(parent, text="Draw ROIs...", command=self._open_roi_editor).grid(
+            row=row + 1, column=1, padx=(2, 8), pady=(0, 2), sticky="w")
+        self._add_entry(parent, row + 2, 0, self.vars["roi_min_overlap"], "ROI min overlap (%)")
+
+    def _open_roi_editor(self):
+        folder = self.vars["folder_path"].get()
+        if not folder or not os.path.isdir(folder):
+            self.log_message("ERROR: Select a valid folder first")
+            return
+        tifs = sorted(
+            (f for f in os.listdir(folder) if f.endswith(".tif") and not f.startswith(".")),
+            key=_natural_sort_key,
+        )
+        if not tifs:
+            self.log_message("ERROR: No .tif files found in the selected folder")
+            return
+        existing = getattr(self, "_roi_editor", None)
+        if existing is not None and existing.winfo_exists():
+            if existing.folder == folder:
+                existing.lift()
+                existing.focus_force()
+                return
+            existing._close()
+            if existing.winfo_exists():
+                return
+        self._roi_editor = _RoiEditorWindow(
+            self, folder, tifs,
+            box_size_var=self.vars["box_size"],
+            step_var=self.vars["bin_shift"],
+            overlap_var=self.vars["roi_min_overlap"],
+            use_roi_var=self.vars["use_roi"],
+        )
+
     def _build_group_stats_controls(self, parent, row):
         """Group-comparison stats: a toggle plus the test-family selector.
 
@@ -697,14 +733,20 @@ class _GUIBase(_TkBase):
         Kruskal–Wallis, no distribution assumption) or parametric (t-test /
         one-way ANOVA, which assume roughly normal groups).
         """
+        # Two short rows so this block never sets the Plot Options width.
         gs = ttk.Frame(parent)
         gs.grid(row=row, column=0, columnspan=6, sticky="w", pady=(4, 0))
         ttk.Checkbutton(gs, variable=self.vars["group_stats"],
                         text="Group stats").pack(side=tk.LEFT, padx=(2, 10))
-        ttk.Label(gs, text="Test:").pack(side=tk.LEFT)
-        ttk.Radiobutton(gs, text="Non-parametric", value="nonparametric",
+        # Anchor group-plot y axes at 0; metrics that can be negative are centred on 0.
+        ttk.Checkbutton(gs, variable=self.vars["group_zero_axis"],
+                        text="Y axis from 0").pack(side=tk.LEFT)
+        gt = ttk.Frame(parent)
+        gt.grid(row=row + 1, column=0, columnspan=6, sticky="w")
+        ttk.Label(gt, text="Test:").pack(side=tk.LEFT, padx=(2, 0))
+        ttk.Radiobutton(gt, text="Non-parametric", value="nonparametric",
                         variable=self.vars["group_stats_test"]).pack(side=tk.LEFT, padx=(4, 0))
-        ttk.Radiobutton(gs, text="Parametric (ANOVA / t-test)", value="parametric",
+        ttk.Radiobutton(gt, text="Parametric", value="parametric",
                         variable=self.vars["group_stats_test"]).pack(side=tk.LEFT, padx=(4, 0))
 
     def _build_smoothing(self, parent, default_poly=2):
@@ -1161,6 +1203,8 @@ class _GUIBase(_TkBase):
         for key in ("box_size", "bin_shift", "line_width", "subframe_size", "subframe_roll"):
             if key in p and isinstance(p[key], (int, float)) and p[key] <= 0:
                 errors.append(f"{key.replace('_',' ').title()} must be > 0")
+        if "roi_min_overlap" in p and not (0 < p["roi_min_overlap"] <= 100):
+            errors.append("ROI min overlap must be between 1 and 100 %")
         for key in ("acf_peak_thresh", "ccf_peak_thresh"):
             if key in p and not (0 < p[key] <= 1):
                 errors.append(f"{key.replace('_',' ').title()} must be between 0 and 1")
@@ -1290,6 +1334,14 @@ class _GUIBase(_TkBase):
             import shutil
             shutil.copy2(src, dst)
 
+        if self.vars.get("use_roi") is not None and self.vars["use_roi"].get():
+            from waveanalysis.image_props.roi_mask import load_rois, save_rois
+            try:
+                roi = load_rois(folder).get(chosen)
+                if roi is not None:
+                    save_rois(tmp, {chosen: roi})
+            except Exception as e:
+                self.log_message(f"WARNING: Could not read ROIs: {e}")
         self.log_message(f"Test mode: running on {chosen} only")
         self._test_folder_path_once = tmp
         self._ignore_group_names_once = self._has_group_names
@@ -1369,25 +1421,45 @@ class _GUIBase(_TkBase):
             display_shape = np.asarray(image[0, 0, 0], dtype=float).shape
             height, width = display_shape
             half = box_size // 2
+            # ROI crop: only boxes overlapping the ROI enough are analyzed
+            roi, kept = None, None
+            if "use_roi" in self.vars and self.vars["use_roi"].get():
+                from waveanalysis.image_props.roi_mask import load_rois, roi_bin_overlap
+                roi = load_rois(os.path.dirname(image_path)).get(os.path.basename(image_path))
+                if roi is not None:
+                    min_overlap = float(self.vars["roi_min_overlap"].get()) / 100
+                    kept = roi_bin_overlap(roi, (height, width), box_size, step) >= min_overlap - 1e-9
             count = 0
+            total = 0
             for channel in range(min(image.shape[2], 2)):
                 display = np.asarray(image[0, 0, channel], dtype=float)
                 preview = self._normalize_preview_image(display)
                 channel_image = Image.fromarray(preview).convert("RGB")
                 draw = ImageDraw.Draw(channel_image, "RGBA")
                 channel_count = 0
-                for y_center in range(half, height - half, step):
-                    for x_center in range(half, width - half, step):
+                total = 0
+                for r, y_center in enumerate(range(half, height - half, step)):
+                    for c, x_center in enumerate(range(half, width - half, step)):
+                        total += 1
+                        if kept is not None and not kept[r, c]:
+                            continue
                         x0 = x_center - half
                         y0 = y_center - half
                         x1 = x0 + box_size - 1
                         y1 = y0 + box_size - 1
                         draw.rectangle((x0, y0, x1, y1), outline=(245, 245, 245, 150), width=1)
                         channel_count += 1
+                if roi is not None:
+                    from waveanalysis.image_props.roi_mask import roi_outline
+                    draw.line([tuple(pt) for pt in roi_outline(roi)], fill=(51, 224, 255, 230), width=1)
                 count = max(count, channel_count)
                 channel_images.append(channel_image)
             pil_image = self._join_preview_channels(channel_images)
             info = f"Box bins: box size {box_size}px, shift {step}px, {count} bins"
+            if roi is not None:
+                info += f" inside the ROI (of {total}; min overlap {self.vars['roi_min_overlap'].get()}%)"
+            elif "use_roi" in self.vars and self.vars["use_roi"].get():
+                info += " (no ROI drawn for this image - whole image)"
 
         return pil_image, info
 
@@ -1505,7 +1577,8 @@ class _GUIBase(_TkBase):
                               "plot_metric_correlations",
                               "plot_indv_ACFs", "plot_indv_CCFs", "plot_indv_peaks",
                               "plot_heatmaps", "plot_landmark_shifts", "plot_indv_landmark_shifts",
-                              "plot_fts", "calc_phase_lag", "dark_plots", "group_stats", "group_stats_test")
+                              "plot_fts", "calc_phase_lag", "dark_plots", "group_stats", "group_stats_test",
+                              "group_zero_axis")
                     if k in self._resolved_params
                 }
             errs = self._validate_inputs()
@@ -1556,6 +1629,8 @@ class BaseGUI(_GUIBase):
             "Ch4_name": tk.StringVar(value=""),
             "box_size": tk.IntVar(value=20),
             "bin_shift": tk.IntVar(value=20),
+            "use_roi": tk.BooleanVar(value=False),
+            "roi_min_overlap": tk.IntVar(value=75),
             "small_shifts_correction": tk.BooleanVar(value=True),
             "plot_summary_ACFs": tk.BooleanVar(value=True),
             "plot_summary_CCFs": tk.BooleanVar(value=True),
@@ -1572,6 +1647,7 @@ class BaseGUI(_GUIBase):
             "dark_plots": tk.BooleanVar(value=True),
             "group_stats": tk.BooleanVar(value=True),
             "group_stats_test": tk.StringVar(value="nonparametric"),
+            "group_zero_axis": tk.BooleanVar(value=False),
             "acf_peak_thresh": tk.DoubleVar(value=0.1),
             "ccf_peak_thresh": tk.DoubleVar(value=0.1),
             "peak_prominence_fraction": tk.DoubleVar(value=0.1),
@@ -1618,6 +1694,7 @@ class BaseGUI(_GUIBase):
         self._add_entry(opts, 5, 0, self.vars["ccf_peak_thresh"], "CCF peak thresh")
         self._add_entry(opts, 6, 0, self.vars["peak_prominence_fraction"], "Peak prom. frac.")
         self._add_check(opts, 7, 0, self.vars["small_shifts_correction"], "Small shifts correction")
+        self._build_roi_controls(opts, 8)
 
         # middle column: smoothing + channel names
         middle = ttk.Frame(top)
@@ -1648,8 +1725,6 @@ class BaseGUI(_GUIBase):
         # plot options (three aligned groups: Summary / Individual / Output)
         pl = ttk.LabelFrame(right, text="Plot Options", padding=4)
         pl.pack(fill=tk.X)
-        pl.columnconfigure(1, minsize=120)
-        pl.columnconfigure(3, minsize=92)
         self._add_check(pl, 0, 0, self.vars["plot_summary_ACFs"], "Summary ACFs")
         self._add_check(pl, 1, 0, self.vars["plot_summary_CCFs"], "Summary CCFs")
         self._add_check(pl, 2, 0, self.vars["plot_summary_peaks"], "Summary peaks")
@@ -1718,6 +1793,8 @@ class RollingGUI(_GUIBase):
             "Ch4_name": tk.StringVar(value=""),
             "box_size": tk.IntVar(value=20),
             "bin_shift": tk.IntVar(value=20),
+            "use_roi": tk.BooleanVar(value=False),
+            "roi_min_overlap": tk.IntVar(value=75),
             "subframe_size": tk.IntVar(value=50),
             "subframe_roll": tk.IntVar(value=5),
             "small_shifts_correction": tk.BooleanVar(value=True),
@@ -1775,6 +1852,7 @@ class RollingGUI(_GUIBase):
         self._add_entry(opts, 7, 0, self.vars["peak_prominence_fraction"], "Peak prom. frac.")
         self._add_check(opts, 8, 0, self.vars["small_shifts_correction"], "Small shifts correction")
         self._add_check(opts, 9, 0, self.vars["dark_plots"], "Dark plots")
+        self._build_roi_controls(opts, 10)
 
         # middle: smoothing + channel names
         middle = ttk.Frame(top)
@@ -1866,6 +1944,7 @@ class KymographGUI(_GUIBase):
             "dark_plots": tk.BooleanVar(value=False),
             "group_stats": tk.BooleanVar(value=True),
             "group_stats_test": tk.StringVar(value="nonparametric"),
+            "group_zero_axis": tk.BooleanVar(value=False),
             "acf_peak_thresh": tk.DoubleVar(value=0.1),
             "ccf_peak_thresh": tk.DoubleVar(value=0.1),
             "peak_prominence_fraction": tk.DoubleVar(value=0.1),
@@ -1940,8 +2019,6 @@ class KymographGUI(_GUIBase):
         # plot options (three aligned groups: Summary / Individual / Output)
         pl = ttk.LabelFrame(right, text="Plot Options", padding=4)
         pl.pack(fill=tk.X)
-        pl.columnconfigure(1, minsize=120)
-        pl.columnconfigure(3, minsize=92)
         self._add_check(pl, 0, 0, self.vars["plot_summary_ACFs"], "Summary ACFs")
         self._add_check(pl, 1, 0, self.vars["plot_summary_CCFs"], "Summary CCFs")
         self._add_check(pl, 2, 0, self.vars["plot_summary_peaks"], "Summary peaks")
@@ -2035,6 +2112,414 @@ class _FilePickerDialog(tk.Toplevel):
 
     def _cancel(self):
         self.result = None
+        self.destroy()
+
+
+class _RoiEditorWindow(tk.Toplevel):
+    """Draw a crop ROI (circle, ellipse, polygon or freehand) for each image.
+
+    The box grid from the current Box size / Box shift settings is drawn live:
+    boxes that overlap the ROI by at least the min overlap are highlighted --
+    those are the only bins that will be analyzed. ROIs are saved per folder
+    in wave_rois.json.
+    """
+
+    _SHAPES = ("Circle", "Ellipse", "Polygon", "Freehand")
+    _HINTS = {
+        "Circle": "Drag from the centre of the region outward.",
+        "Ellipse": "Drag from one corner of the region to the opposite corner.",
+        "Polygon": ("Click to add corners. Double-click, press Enter, or click the first "
+                    "point to close. Backspace removes the last point."),
+        "Freehand": "Hold the mouse button and trace around the region; release to close.",
+    }
+    _KEPT_COLOR = "#ffd24a"
+    _DROPPED_COLOR = "#5a5a5a"
+    _ROI_COLOR = "#33e0ff"
+    _MAX_BOXES_DRAWN = 6000
+
+    def __init__(self, parent, folder, tifs, box_size_var, step_var, overlap_var, use_roi_var,
+                 start_file=None):
+        super().__init__(parent)
+        from waveanalysis.image_props.roi_mask import load_rois
+
+        self.title("Draw ROIs")
+        self._parent = parent
+        self.folder = folder
+        self.tifs = list(tifs)
+        self._box_var, self._step_var, self._overlap_var = box_size_var, step_var, overlap_var
+        self._use_roi_var = use_roi_var
+        try:
+            self.rois = load_rois(folder)
+        except Exception as e:
+            messagebox.showwarning("Draw ROIs", f"Could not read existing ROIs, starting fresh:\n{e}",
+                                   parent=self)
+            self.rois = {}
+        self._dirty = False
+        self._display_cache = {}
+        self._photo_cache = {}
+        self._drawing = None
+        self._scale, self._offset, self._img_shape = 1.0, (0.0, 0.0), (1, 1)
+
+        self.shape_var = tk.StringVar(value="Circle")
+        self.file_var = tk.StringVar(value=start_file if start_file in self.tifs else self.tifs[0])
+
+        bar = ttk.Frame(self, padding=(8, 6, 8, 2))
+        bar.pack(fill=tk.X)
+        ttk.Button(bar, text="<", width=3, command=lambda: self._step_file(-1)).pack(side=tk.LEFT)
+        combo = ttk.Combobox(bar, textvariable=self.file_var, values=self.tifs, state="readonly", width=32)
+        combo.pack(side=tk.LEFT, padx=4)
+        combo.bind("<<ComboboxSelected>>", lambda _e: self._change_file())
+        ttk.Button(bar, text=">", width=3, command=lambda: self._step_file(1)).pack(side=tk.LEFT)
+        ttk.Separator(bar, orient="vertical").pack(side=tk.LEFT, fill=tk.Y, padx=8)
+        ttk.Label(bar, text="Shape:").pack(side=tk.LEFT)
+        for name in self._SHAPES:
+            ttk.Radiobutton(bar, text=name, value=name, variable=self.shape_var,
+                            command=self._cancel_drawing).pack(side=tk.LEFT, padx=2)
+        ttk.Separator(bar, orient="vertical").pack(side=tk.LEFT, fill=tk.Y, padx=8)
+        ttk.Label(bar, text="Min overlap (%)").pack(side=tk.LEFT)
+        ttk.Spinbox(bar, from_=1, to=100, increment=5, width=4, textvariable=self._overlap_var,
+                    command=self._redraw).pack(side=tk.LEFT, padx=(4, 0))
+
+        bar2 = ttk.Frame(self, padding=(8, 2))
+        bar2.pack(fill=tk.X)
+        ttk.Button(bar2, text="Clear ROI", command=self._clear_roi).pack(side=tk.LEFT)
+        ttk.Button(bar2, text="Copy ROI to all images", command=self._copy_to_all).pack(side=tk.LEFT, padx=4)
+        ttk.Button(bar2, text="Close", command=self._close).pack(side=tk.RIGHT)
+        ttk.Button(bar2, text="Save", command=self._save).pack(side=tk.RIGHT, padx=4)
+
+        self.info = ttk.Label(self, text="", padding=(8, 2))
+        self.info.pack(fill=tk.X)
+        self.hint = ttk.Label(self, text="", padding=(8, 0, 8, 4))
+        self.hint.pack(fill=tk.X)
+
+        self.canvas = tk.Canvas(self, bg="#202020", highlightthickness=0, cursor="crosshair")
+        self.canvas.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+        self.canvas.bind("<Configure>", lambda _e: self._redraw())
+        self.canvas.bind("<ButtonPress-1>", self._on_press)
+        self.canvas.bind("<B1-Motion>", self._on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_release)
+        self.canvas.bind("<Double-Button-1>", self._on_double)
+        self.canvas.bind("<Motion>", self._on_motion)
+        for seq in ("<Button-2>", "<Button-3>"):
+            self.canvas.bind(seq, lambda _e: self._cancel_drawing())
+        self.bind("<Escape>", lambda _e: self._cancel_drawing())
+        self.bind("<Return>", lambda _e: self._finish_polygon())
+        self.bind("<BackSpace>", lambda _e: self._undo_point())
+
+        self._traces = []
+        for var in (self._box_var, self._step_var, self._overlap_var):
+            self._traces.append((var, var.trace_add("write", lambda *_a: self._redraw())))
+
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        w = min(max(self.winfo_screenwidth() - 200, 600), 1100)
+        h = min(max(self.winfo_screenheight() - 200, 500), 900)
+        self.geometry(f"{w}x{h}")
+        self.after(50, self._redraw)
+
+    # ---- data helpers ----
+
+    @property
+    def _current_file(self):
+        return self.file_var.get()
+
+    def _display_image(self, name):
+        if name not in self._display_cache:
+            import numpy as np
+            from waveanalysis.image_props.image_to_np_arrays import tiff_to_np_array_multi_frame
+            arr = tiff_to_np_array_multi_frame(os.path.join(self.folder, name))
+            # mean over time of channel 1: shows the whole region the waves cover
+            proj = np.asarray(arr[:, 0, 0], dtype=float).mean(axis=0)
+            self._display_cache[name] = _GUIBase._normalize_preview_image(proj)
+        return self._display_cache[name]
+
+    def _bin_params(self):
+        try:
+            box, step = int(self._box_var.get()), int(self._step_var.get())
+            overlap = float(self._overlap_var.get())
+        except (tk.TclError, ValueError):
+            return None
+        if box <= 1 or step <= 0 or not (0 < overlap <= 100):
+            return None
+        return box, step, overlap
+
+    def _drawing_roi(self):
+        import math
+        d = self._drawing
+        if d is None:
+            return None
+        if d["kind"] == "Circle":
+            (cx, cy), (ex, ey) = d["start"], d["end"]
+            r = math.hypot(ex - cx, ey - cy)
+            return {"shape": "ellipse", "bbox": [cx - r, cy - r, cx + r, cy + r]}
+        if d["kind"] == "Ellipse":
+            (x0, y0), (x1, y1) = d["start"], d["end"]
+            return {"shape": "ellipse", "bbox": [x0, y0, x1, y1]}
+        return {"shape": "polygon", "points": [list(p) for p in d["points"]]}
+
+    # ---- drawing ----
+
+    def _to_canvas(self, x, y):
+        ox, oy = self._offset
+        return ox + (x + 0.5) * self._scale, oy + (y + 0.5) * self._scale
+
+    def _to_image(self, event):
+        ox, oy = self._offset
+        h, w = self._img_shape
+        x = min(max((event.x - ox) / self._scale - 0.5, 0.0), w - 1.0)
+        y = min(max((event.y - oy) / self._scale - 0.5, 0.0), h - 1.0)
+        return (round(x, 1), round(y, 1))
+
+    def _redraw(self):
+        from PIL import Image, ImageTk
+        from waveanalysis.image_props.roi_mask import is_valid_roi, roi_bin_overlap, roi_outline
+
+        if not self.winfo_exists():
+            return
+        cw, ch = self.canvas.winfo_width(), self.canvas.winfo_height()
+        if cw < 20 or ch < 20:
+            return
+        name = self._current_file
+        try:
+            img8 = self._display_image(name)
+        except Exception as e:
+            self.canvas.delete("all")
+            self.info.configure(text=f"Could not load {name}: {e}")
+            return
+        h, w = img8.shape
+        self._img_shape = (h, w)
+        scale = min((cw - 8) / w, (ch - 8) / h)
+        dw, dh = max(1, int(w * scale)), max(1, int(h * scale))
+        self._scale, self._offset = scale, ((cw - dw) / 2, (ch - dh) / 2)
+
+        key = (name, dw, dh)
+        if key not in self._photo_cache:
+            self._photo_cache = {k: v for k, v in self._photo_cache.items() if k[0] == name}
+            resample = Image.NEAREST if scale >= 1 else Image.BILINEAR
+            self._photo_cache[key] = ImageTk.PhotoImage(Image.fromarray(img8).resize((dw, dh), resample))
+        self.canvas.delete("all")
+        self.canvas.create_image(*self._offset, image=self._photo_cache[key], anchor="nw")
+
+        # live shape while dragging a circle/ellipse, otherwise the saved ROI
+        roi = self.rois.get(name)
+        if self._drawing is not None and self._drawing["kind"] in ("Circle", "Ellipse"):
+            candidate = self._drawing_roi()
+            roi = candidate if is_valid_roi(candidate) else None
+
+        params = self._bin_params()
+        n_rois = sum(1 for t in self.tifs if t in self.rois)
+        status = f"{n_rois}/{len(self.tifs)} images have an ROI" + (" - unsaved changes" if self._dirty else "")
+        if params is None:
+            self.info.configure(text=f"Enter a valid box size, shift and min overlap.   |   {status}")
+        else:
+            box, step, overlap = params
+            self._draw_bins(roi, box, step, overlap, status, roi_bin_overlap)
+
+        if roi is not None:
+            pts = roi_outline(roi)
+            flat = [c for x, y in pts for c in self._to_canvas(x, y)]
+            self.canvas.create_line(*flat, fill=self._ROI_COLOR, width=2)
+
+        # in-progress polygon / freehand outline
+        d = self._drawing
+        if d is not None and d["kind"] in ("Polygon", "Freehand") and d["points"]:
+            flat = [c for x, y in d["points"] for c in self._to_canvas(x, y)]
+            if len(flat) >= 4:
+                self.canvas.create_line(*flat, fill=self._ROI_COLOR, width=2)
+            fx, fy = self._to_canvas(*d["points"][0])
+            self.canvas.create_oval(fx - 4, fy - 4, fx + 4, fy + 4, outline=self._ROI_COLOR, width=2)
+
+        self.hint.configure(text=self._HINTS[self.shape_var.get()]
+                            + "  Esc cancels. A new shape replaces this image's ROI.")
+
+    def _draw_bins(self, roi, box, step, overlap, status, roi_bin_overlap):
+        import numpy as np
+
+        h, w = self._img_shape
+        half = box // 2
+        ys = list(range(half, h - half, step))
+        xs = list(range(half, w - half, step))
+        total = len(xs) * len(ys)
+        if total == 0:
+            self.info.configure(text=f"Box size {box}px is larger than the image.   |   {status}")
+            return
+        if roi is not None:
+            kept = (roi_bin_overlap(roi, (h, w), box, step) >= overlap / 100 - 1e-9)
+            n_kept = int(kept.sum())
+            text = (f"{n_kept} of {total} bins inside the ROI "
+                    f"({box}px boxes, {step}px shift, >= {overlap:g}% overlap)")
+        else:
+            kept = np.ones((len(ys), len(xs)), dtype=bool)
+            n_kept = total
+            text = f"No ROI for this image - whole image would be analyzed ({total} bins)"
+        self.info.configure(text=f"{text}   |   {status}")
+
+        draw_dropped = roi is not None and total <= self._MAX_BOXES_DRAWN
+        if n_kept > self._MAX_BOXES_DRAWN:
+            return  # too many to draw usefully; the count above still applies
+        s = self._scale
+        # dropped boxes first so the kept (analyzed) boxes' edges draw on top
+        passes = ([(False, self._DROPPED_COLOR, (2, 3))] if draw_dropped else []) + \
+                 [(True, self._KEPT_COLOR, None)]
+        for want_kept, color, dash in passes:
+            for r, yc in enumerate(ys):
+                for c, xc in enumerate(xs):
+                    if bool(kept[r, c]) != want_kept:
+                        continue
+                    x0, y0 = self._to_canvas(xc - half - 0.5, yc - half - 0.5)
+                    self.canvas.create_rectangle(x0, y0, x0 + box * s, y0 + box * s,
+                                                 outline=color, dash=dash)
+
+    # ---- mouse / keys ----
+
+    def _on_press(self, event):
+        import math
+        kind = self.shape_var.get()
+        p = self._to_image(event)
+        if kind in ("Circle", "Ellipse"):
+            self._drawing = {"kind": kind, "start": p, "end": p}
+        elif kind == "Freehand":
+            self._drawing = {"kind": kind, "points": [p]}
+        else:  # Polygon: each click adds a corner
+            d = self._drawing
+            if d is None or d["kind"] != "Polygon":
+                self._drawing = {"kind": "Polygon", "points": [p]}
+            else:
+                first = d["points"][0]
+                near_first = math.hypot(p[0] - first[0], p[1] - first[1]) * self._scale < 8
+                if len(d["points"]) >= 3 and near_first:
+                    self._finish_polygon()
+                    return
+                if p != d["points"][-1]:
+                    d["points"].append(p)
+        self._redraw()
+
+    def _on_drag(self, event):
+        import math
+        d = self._drawing
+        if d is None:
+            return
+        p = self._to_image(event)
+        if d["kind"] in ("Circle", "Ellipse"):
+            d["end"] = p
+            self._redraw()
+        elif d["kind"] == "Freehand":
+            last = d["points"][-1]
+            if math.hypot(p[0] - last[0], p[1] - last[1]) * self._scale >= 3:
+                d["points"].append(p)
+                self._redraw()
+
+    def _on_release(self, _event):
+        d = self._drawing
+        if d is not None and d["kind"] in ("Circle", "Ellipse", "Freehand"):
+            self._commit()
+
+    def _on_double(self, _event):
+        self._finish_polygon()
+
+    def _on_motion(self, event):
+        d = self._drawing
+        self.canvas.delete("rubber")
+        if d is not None and d["kind"] == "Polygon" and d["points"]:
+            x0, y0 = self._to_canvas(*d["points"][-1])
+            self.canvas.create_line(x0, y0, event.x, event.y, fill=self._ROI_COLOR,
+                                    dash=(4, 3), tags="rubber")
+
+    def _finish_polygon(self):
+        d = self._drawing
+        if d is not None and d["kind"] == "Polygon":
+            self._commit()
+
+    def _undo_point(self):
+        d = self._drawing
+        if d is not None and d["kind"] == "Polygon" and d["points"]:
+            d["points"].pop()
+            if not d["points"]:
+                self._drawing = None
+            self._redraw()
+
+    def _commit(self):
+        from waveanalysis.image_props.roi_mask import is_valid_roi
+        roi = self._drawing_roi()
+        self._drawing = None
+        if is_valid_roi(roi):
+            if roi["shape"] == "ellipse":
+                roi["bbox"] = [round(v, 1) for v in roi["bbox"]]
+            self.rois[self._current_file] = roi
+            self._dirty = True
+        self._redraw()
+
+    def _cancel_drawing(self):
+        self._drawing = None
+        self._redraw()
+
+    # ---- buttons ----
+
+    def _change_file(self):
+        self._drawing = None
+        self._redraw()
+
+    def _step_file(self, delta):
+        i = self.tifs.index(self._current_file) if self._current_file in self.tifs else 0
+        self.file_var.set(self.tifs[(i + delta) % len(self.tifs)])
+        self._change_file()
+
+    def _clear_roi(self):
+        self._drawing = None
+        if self.rois.pop(self._current_file, None) is not None:
+            self._dirty = True
+        self._redraw()
+
+    def _copy_to_all(self):
+        import copy
+        roi = self.rois.get(self._current_file)
+        if roi is None:
+            messagebox.showinfo("Copy ROI", "Draw an ROI on this image first.", parent=self)
+            return
+        others = [t for t in self.tifs if t != self._current_file]
+        if not others:
+            return
+        replaced = sum(1 for t in others if t in self.rois)
+        msg = f"Copy this ROI to the other {len(others)} image(s)?"
+        if replaced:
+            msg += f"\n\n{replaced} existing ROI(s) will be replaced."
+        if not messagebox.askyesno("Copy ROI", msg, parent=self):
+            return
+        for t in others:
+            self.rois[t] = copy.deepcopy(roi)
+        self._dirty = True
+        self._redraw()
+
+    def _save(self):
+        from waveanalysis.image_props.roi_mask import save_rois
+        try:
+            path = save_rois(self.folder, self.rois)
+        except Exception as e:
+            messagebox.showerror("Save ROIs", f"Could not save ROIs:\n{e}", parent=self)
+            return False
+        self._dirty = False
+        n = len(self.rois)
+        if n:
+            self._use_roi_var.set(True)
+        try:
+            self._parent.log_message(
+                f"Saved {n} ROI(s) to {path}" + (" - ROI crop turned on" if n else " (all ROIs cleared)"))
+        except Exception:
+            pass
+        self._redraw()
+        return True
+
+    def _close(self):
+        if self._dirty:
+            answer = messagebox.askyesnocancel("Draw ROIs", "Save ROI changes before closing?", parent=self)
+            if answer is None:
+                return
+            if answer and not self._save():
+                return
+        for var, trace_id in self._traces:
+            try:
+                var.trace_remove("write", trace_id)
+            except Exception:
+                pass
         self.destroy()
 
 
@@ -2562,6 +3047,8 @@ class _PlotViewer(tk.Toplevel):
             value="Parametric" if self._settings.get("stats_test") == "parametric" else "Non-parametric")
         ttk.Combobox(nav, textvariable=self.compare_test_var, state="readonly", width=15,
                      values=["Non-parametric", "Parametric"]).pack(side=tk.LEFT, padx=(2, 8))
+        self.compare_zero_var = tk.BooleanVar(value=bool(self._settings.get("zero_axis", False)))
+        ttk.Checkbutton(nav, variable=self.compare_zero_var, text="Y from 0").pack(side=tk.LEFT, padx=(0, 8))
         ttk.Button(nav, text="Group Correlations", command=self._make_group_correlations).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(nav, text="Exclude Images…", command=self._open_exclusions).pack(side=tk.LEFT, padx=(0, 4))
         self.exclusions_label = ttk.Label(nav, text="")
@@ -2610,9 +3097,11 @@ class _PlotViewer(tk.Toplevel):
         ttk.Checkbutton(scatter, variable=self.scatter_dark_var, text="Dark").grid(row=0, column=4, padx=(0, 8))
         self.scatter_stats_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(scatter, variable=self.scatter_stats_var, text="Stats/trends").grid(row=0, column=5, padx=(0, 8))
-        ttk.Button(scatter, text="Compute Plot", command=self._make_group_scatter).grid(row=0, column=6)
+        self.scatter_zero_var = tk.BooleanVar(value=bool(self._settings.get("zero_axis", False)))
+        ttk.Checkbutton(scatter, variable=self.scatter_zero_var, text="Axes from 0").grid(row=0, column=6, padx=(0, 8))
+        ttk.Button(scatter, text="Compute Plot", command=self._make_group_scatter).grid(row=0, column=7)
         self.scatter_status = ttk.Label(scatter, text="", wraplength=900)
-        self.scatter_status.grid(row=1, column=0, columnspan=7, sticky="w", pady=(4, 0))
+        self.scatter_status.grid(row=1, column=0, columnspan=8, sticky="w", pady=(4, 0))
 
         if not self._metric_labels:
             self.scatter_x_combo.configure(state="disabled")
@@ -2798,6 +3287,7 @@ class _PlotViewer(tk.Toplevel):
                 y_param=y_col,
                 dark_plots=self.scatter_dark_var.get(),
                 add_stats=self.scatter_stats_var.get(),
+                zero_axis=self.scatter_zero_var.get(),
             )
             out_dir = os.path.join(self.results_path, "group_scatter_graphs")
             os.makedirs(out_dir, exist_ok=True)
@@ -2845,10 +3335,13 @@ class _PlotViewer(tk.Toplevel):
             from waveanalysis.data_workflows.regenerate_group_plots import save_viewer_settings
             labels = {**{k: v for k, v in (self._settings.get("group_labels") or {}).items()
                          if k not in order}, **labels}
+            zero_axis = bool(self.compare_zero_var.get())
             save_viewer_settings(self.results_path, group_order=order, group_labels=labels,
-                                 add_stats=self.compare_stats_var.get(), stats_test=stats_test)
+                                 add_stats=self.compare_stats_var.get(), stats_test=stats_test,
+                                 zero_axis=zero_axis)
             self._settings.update(group_order=order, group_labels=labels,
-                                  add_stats=self.compare_stats_var.get(), stats_test=stats_test)
+                                  add_stats=self.compare_stats_var.get(), stats_test=stats_test,
+                                  zero_axis=zero_axis)
             # Re-make every group-level plot (comparison, quality, reliability,
             # correlations) so they all share the new order, names and stats.
             from waveanalysis.data_workflows.regenerate_group_plots import regenerate_group_plots
@@ -3461,7 +3954,7 @@ _HELP = {
          "the movie before analysis."),
         ("Crop out black / background regions",
          "Empty areas (from drift correction or true background) add meaningless "
-         "bins. Crop them out, or crop each region of interest into its own file."),
+         "bins. Crop them out with an ROI (Draw ROIs...), or crop each region into its own file."),
         ("Bleaching & z-drift",
          "Both bias amplitude and width measurements. It is best to avoid them at "
          "acquisition, since bleach-correction algorithms can add their own "
@@ -3474,10 +3967,13 @@ _HELP = {
         ("Z-stacks",
          "Files with more than one z plane are max-projected along z before "
          "analysis."),
-        ("One image = one region (for now)",
-         "The tool analyzes the entire image. To isolate a cell or exclude "
-         "background, crop it into a separate file. Mask-based sub-region analysis "
-         "is planned."),
+        ("Crop to an ROI",
+         "In Standard and Rolling mode, Draw ROIs... lets you outline the region to "
+         "analyze in each image (circle, ellipse, polygon or freehand). Only boxes "
+         "that overlap the ROI by at least the ROI min overlap are analyzed, numbered "
+         "1..N; heatmaps show them in place with the ROI outlined. ROIs are saved in "
+         "wave_rois.json in the image folder. Images without an ROI are analyzed "
+         "whole."),
         ("Dataset character",
          "Standard and kymograph modes want a few consistent periods; rolling wants "
          "many periods that vary over time."),

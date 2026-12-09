@@ -105,3 +105,50 @@ def _smooth_bin_values_inplace(
                 )
 
     return bin_values
+
+
+def _apply_roi_crop(
+    bin_values: np.ndarray,
+    img_props: dict,
+    rois: dict,
+    file_name: str,
+    image_shape: tuple,
+    roi_min_overlap: float,
+    log_params: dict[str, Any],
+) -> tuple:
+    """
+    Keep only the box bins that fall inside this file's ROI (if it has one).
+
+    bin_values is (frames, channels, bins) over the full grid. Returns the
+    (possibly) cropped bin_values and the new bin count. When an ROI is applied,
+    img_props gains 'roi', 'roi_bin_index' (flat grid index of each kept bin)
+    and 'num_grid_bins'; heatmaps use these to map results back onto the grid.
+    """
+    from waveanalysis.image_props.roi_mask import roi_bin_index
+
+    num_bins = bin_values.shape[-1]
+    roi = rois.get(file_name) if rois else None
+    if roi is None:
+        if rois:
+            log_params.setdefault('ROI', []).append(f"{file_name}: no ROI drawn, whole image analyzed")
+        return bin_values, num_bins
+
+    index = roi_bin_index(
+        roi, image_shape,
+        box_size=img_props['box_size'], step=img_props['step'],
+        min_overlap=roi_min_overlap,
+    )
+    if index.size == 0:
+        raise ValueError(
+            f"No bins overlap the ROI by >= {roi_min_overlap:.0%}. "
+            "Draw a larger ROI, use a smaller box, or lower the ROI overlap."
+        )
+
+    img_props['roi'] = roi
+    img_props['roi_bin_index'] = index
+    img_props['num_grid_bins'] = num_bins
+    log_params.setdefault('ROI', []).append(
+        f"{file_name}: {roi['shape']} ROI, {index.size}/{num_bins} bins kept (min overlap {roi_min_overlap:.0%})"
+    )
+    print(f'ROI crop: {index.size} of {num_bins} bins inside the ROI')
+    return np.ascontiguousarray(bin_values[..., index]), int(index.size)

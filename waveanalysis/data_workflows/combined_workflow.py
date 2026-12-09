@@ -8,7 +8,8 @@ import waveanalysis.plotting as pt
 import waveanalysis.signal_processing as sp
 import waveanalysis.housekeeping.housekeeping_functions as hf
 
-from waveanalysis.data_workflows._helpers import _setup_workflow, _load_image_props, _smooth_bin_values_inplace
+from waveanalysis.data_workflows._helpers import _setup_workflow, _load_image_props, _smooth_bin_values_inplace, _apply_roi_crop
+from waveanalysis.image_props.roi_mask import load_rois
 from waveanalysis.image_props.image_bin_calc import create_multi_frame_bin_array, create_kymo_bin_array, smooth_signal
 from waveanalysis.image_props.image_to_np_arrays import tiff_to_np_array_multi_frame, tiff_to_np_array_single_frame
 from waveanalysis.summarize_save.save_stats import save_parameter_means_to_csv, get_mean_CCF_values, get_indv_CCF_values, save_ccf_values_to_csv
@@ -37,6 +38,8 @@ def combined_workflow(
     edge_height_fraction: float = 0.5,
     group_order: list = None,
     group_labels: dict = None,
+    use_roi: bool = False,
+    roi_min_overlap: float = 0.75,
 ) -> pd.DataFrame:
     '''
     This is the combined workflow for kymographs and standard analysis. It processes the image files in the 
@@ -88,6 +91,11 @@ def combined_workflow(
     # empty list to fill with summary data for each file, and column headers list
     summary_list, col_headers = [], []
 
+    # ROI crops drawn in the GUI (standard analysis only); {} = analyze whole images
+    rois = load_rois(folder_path) if (use_roi and analysis_type == 'standard') else {}
+    if use_roi and analysis_type == 'standard' and not rois:
+        print('ROI crop is on, but no ROIs were found -- analyzing whole images')
+
     print('Processing files...')
 
     with tqdm(total = len(file_names)) as pbar:
@@ -125,6 +133,11 @@ def combined_workflow(
                     bin_values, num_bins, num_x_bins, num_y_bins = create_multi_frame_bin_array(image=image_array, img_props=img_props)
                     img_props['num_x_bins'] = num_x_bins
                     img_props['num_y_bins'] = num_y_bins
+                    bin_values, num_bins = _apply_roi_crop(
+                        bin_values, img_props, rois, file_name,
+                        image_shape=image_array.shape[-2:],
+                        roi_min_overlap=roi_min_overlap, log_params=log_params,
+                    )
                     raw_bin_values = bin_values.copy() if smoothing else None
                     bin_values = _smooth_bin_values_inplace(bin_values, num_bins, img_props['num_channels'], smoothing_params)
                 else:  # kymograph
@@ -520,6 +533,8 @@ def combined_workflow(
             # and which test family (rank-based non-parametric vs t-test/ANOVA).
             group_stats = plot_flags.get("group_stats", True)
             group_stats_test = plot_flags.get("group_stats_test", "nonparametric")
+            # Start y axes at 0 (centred on 0 for metrics that can be negative).
+            group_zero_axis = plot_flags.get("group_zero_axis", False)
 
             # generate comparisons between each group
             mean_parameter_figs = pt.generate_group_comparison(
@@ -532,6 +547,7 @@ def combined_workflow(
                 group_labels=group_labels,
                 add_stats=group_stats,
                 stats_test=group_stats_test,
+                zero_axis=group_zero_axis,
             )
             group_plots_save_path = os.path.join(main_save_path, "group_comparison_graphs")
             os.makedirs(group_plots_save_path, exist_ok=True) if not test else None
@@ -549,6 +565,7 @@ def combined_workflow(
                 group_labels=group_labels,
                 add_stats=group_stats,
                 stats_test=group_stats_test,
+                zero_axis=group_zero_axis,
             ))
             quality_figs.update(pt.generate_group_coverage(
                 summary_df=summary_df,
@@ -558,6 +575,7 @@ def combined_workflow(
                 group_labels=group_labels,
                 add_stats=group_stats,
                 stats_test=group_stats_test,
+                zero_axis=group_zero_axis,
             ))
             quality_figs.update(pt.generate_group_per_image_reliability(
                 summary_df=summary_df,

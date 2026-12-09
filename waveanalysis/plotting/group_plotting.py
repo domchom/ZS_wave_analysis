@@ -155,6 +155,45 @@ def _add_significance_bracket(ax, x1, x2, y, text, dark_plots=False):
             color=color, fontsize=10)
 
 
+def _is_signed_metric(param: str) -> bool:
+    '''True for metrics that are signed offsets and can legitimately be negative.'''
+    return any(key in str(param) for key in _SIGNED_METRIC_KEYS)
+
+
+def _anchor_axis_at_zero(ax, values, signed: bool = False, axis: str = 'y',
+                         dark_plots: bool = False) -> None:
+    '''Anchor an axis to zero so magnitudes are read honestly.
+
+    Metrics that can only be positive start the axis at 0. Metrics that can be
+    negative (signed shifts/differences, or any data below 0) get an axis
+    centred on 0, symmetric in both directions, with a reference line at 0 so
+    the sign of each point reads at a glance. Call after anything that sets
+    headroom (e.g. a significance bracket) so the existing range is kept.
+    '''
+    vals = np.asarray(pd.to_numeric(pd.Series(np.ravel(values)), errors='coerce'), dtype=float)
+    vals = vals[np.isfinite(vals)]
+    get_lim = ax.get_ylim if axis == 'y' else ax.get_xlim
+    set_lim = ax.set_ylim if axis == 'y' else ax.set_xlim
+    lo, hi = get_lim()
+    # Keep a little room past the furthest point so markers are not clipped.
+    reach = 1.05 * np.abs(vals).max() if vals.size else 0.0
+    if vals.size and hi > lo:
+        # Headroom above the data (axis margin, significance bracket) was
+        # sized for the old range; grow it with the new range so labels fit.
+        vmax = vals.max()
+        new_range = max(hi, reach) - min(lo, 0.0)
+        hi = vmax + max(hi - vmax, 0.0) * new_range / (hi - lo)
+    if signed or (vals.size and vals.min() < 0):
+        m = max(abs(lo), abs(hi), reach) or 1.0
+        set_lim(-m, m)
+        line = ax.axhline if axis == 'y' else ax.axvline
+        line(0, color='lightgray' if dark_plots else 'dimgray', lw=0.9, ls='--',
+             alpha=0.7, zorder=0.5)
+    else:
+        hi = max(hi, reach)
+        set_lim(0, hi if hi > 0 else 1.0)
+
+
 def _cohens_d(a, b) -> float:
     '''Pooled-SD Cohen's d effect size for two samples (0 = full overlap).'''
     n1, n2 = len(a), len(b)
@@ -225,6 +264,7 @@ def generate_group_comparison(
     group_labels: dict = None,
     add_stats: bool = True,
     stats_test: str = 'nonparametric',
+    zero_axis: bool = False,
 ) -> dict:
     """
     Generate group comparison plots for each parameter in the summary dataframe.
@@ -250,6 +290,8 @@ def generate_group_comparison(
         add_stats (bool): If True, annotate a group significance test.
         stats_test (str): 'nonparametric' (Mann-Whitney / Kruskal-Wallis) or
                           'parametric' (t-test / one-way ANOVA).
+        zero_axis (bool): If True, start the y axis at 0; metrics that can be
+                          negative get a y axis centred on 0 instead.
 
     Returns:
         dict: A dictionary mapping parameter name -> matplotlib Figure.
@@ -307,6 +349,10 @@ def generate_group_comparison(
                 if add_stats and len(order) >= 2:
                     stat_line = _group_comparison_stats(ax, groups_data, dark_plots, stats_test)
 
+                if zero_axis:
+                    _anchor_axis_at_zero(ax, np.concatenate(groups_data) if groups_data else [],
+                                         signed=_is_signed_metric(param), dark_plots=dark_plots)
+
                 display_param = relabel_metric_text(param, channel_names, edge_height_fraction)
                 title = f'Group comparison: {display_param}'
                 if stat_line:
@@ -358,12 +404,14 @@ def generate_group_metric_scatter(
     channel_names: list = None,
     edge_height_fraction: float = None,
     add_stats: bool = False,
+    zero_axis: bool = False,
 ) -> plt.Figure:
     """
     Generate one grouped scatter plot comparing two summary metrics.
 
     Each point is one processed image/sample. Groups are overlaid on the same
-    axes and separated by both color and marker.
+    axes and separated by both color and marker. With zero_axis, each axis
+    starts at 0, or is centred on 0 for metrics that can be negative.
     """
     required = {'Group Name', x_param, y_param}
     missing = [col for col in required if col not in summary_df.columns]
@@ -421,6 +469,12 @@ def generate_group_metric_scatter(
                 palette=palette,
                 dark_plots=dark_plots,
             )
+
+        if zero_axis:
+            _anchor_axis_at_zero(ax, plot_df[x_param].values, signed=_is_signed_metric(x_param),
+                                 axis='x', dark_plots=dark_plots)
+            _anchor_axis_at_zero(ax, plot_df[y_param].values, signed=_is_signed_metric(y_param),
+                                 axis='y', dark_plots=dark_plots)
 
         legend = ax.legend(title='Group', bbox_to_anchor=(1.02, 1), loc='upper left', borderaxespad=0)
         legend.set_in_layout(False)
@@ -644,6 +698,7 @@ def _quality_box_swarm(
     caution_label: str = None,
     add_stats: bool = True,
     stats_test: str = 'nonparametric',
+    zero_axis: bool = False,
 ) -> plt.Figure:
     '''Draw one box + swarm-per-group figure for a single quality column.
 
@@ -676,6 +731,10 @@ def _quality_box_swarm(
         stat_line = None
         if add_stats and len(order) >= 2:
             stat_line = _group_comparison_stats(ax, groups_data, dark_plots, stats_test)
+
+        if zero_axis:
+            _anchor_axis_at_zero(ax, np.concatenate(groups_data) if groups_data else [],
+                                 dark_plots=dark_plots)
 
         # Shade the caution region (e.g. >50% of bins with no detection).
         if caution_level is not None:
@@ -715,6 +774,7 @@ def generate_group_detection_quality(
     group_labels: dict = None,
     add_stats: bool = True,
     stats_test: str = 'nonparametric',
+    zero_axis: bool = False,
 ) -> dict:
     '''
     Generate detection-failure comparisons per group.
@@ -750,6 +810,7 @@ def generate_group_detection_quality(
                 caution_label=f'caution: >{_DETECTION_CAUTION_PCNT:.0f}% undetected',
                 add_stats=add_stats,
                 stats_test=stats_test,
+                zero_axis=zero_axis,
             )
         except ValueError:
             log_params.setdefault('Plotting errors', []).append(
@@ -766,6 +827,7 @@ def generate_group_coverage(
     group_labels: dict = None,
     add_stats: bool = True,
     stats_test: str = 'nonparametric',
+    zero_axis: bool = False,
 ) -> dict:
     '''
     Generate a per-group coverage comparison from the 'Num Bins' column.
@@ -795,6 +857,7 @@ def generate_group_coverage(
         dark_plots=dark_plots,
         add_stats=add_stats,
         stats_test=stats_test,
+        zero_axis=zero_axis,
     )
     return figs
 

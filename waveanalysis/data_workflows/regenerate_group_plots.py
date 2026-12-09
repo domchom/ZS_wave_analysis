@@ -37,6 +37,7 @@ _LOG_KEYS = {
     "Dark Plots": ("dark_plots", False),
     "Group Stats": ("add_stats", True),
     "Group Stats Test": ("stats_test", "nonparametric"),
+    "Group Zero Axis": ("zero_axis", False),
 }
 
 
@@ -87,7 +88,7 @@ def effective_settings(results_path: str, fallback_channel_names=None) -> dict:
     """Run-log settings, overridden by Plot Viewer choices (order, names, stats)."""
     settings = read_run_settings(results_path)
     viewer = read_viewer_settings(results_path)
-    for key in ("group_order", "group_labels", "add_stats", "stats_test"):
+    for key in ("group_order", "group_labels", "add_stats", "stats_test", "zero_axis"):
         if key in viewer:
             settings[key] = viewer[key]
     if not settings.get("channel_names") and fallback_channel_names:
@@ -159,7 +160,8 @@ def regenerate_group_plots(
         group_labels=settings.get("group_labels"),
     )
     stats = dict(add_stats=bool(settings.get("add_stats", True)),
-                 stats_test=settings.get("stats_test") or "nonparametric")
+                 stats_test=settings.get("stats_test") or "nonparametric",
+                 zero_axis=bool(settings.get("zero_axis", False)))
     names = dict(channel_names=settings.get("channel_names"),
                  edge_height_fraction=settings.get("edge_height_fraction") or 0.5)
     written = {}

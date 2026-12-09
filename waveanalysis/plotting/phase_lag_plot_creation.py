@@ -2,6 +2,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 from waveanalysis.housekeeping.housekeeping_functions import get_channel_name
 from waveanalysis.plotting.style import style_context, apply_dark
+from waveanalysis.image_props.roi_mask import expand_to_grid
 
 def plot_phase_lag_workflow(
     img_metrics: dict,
@@ -63,10 +64,13 @@ def return_phase_lag_figure(
             plv_cmap = plt.get_cmap('hot').copy()
             plv_cmap.set_bad(bad_color)
 
-            lag_im = ax_lag.imshow(phase_lags.reshape(grid_shape), cmap=lag_cmap, vmin=-np.pi, vmax=np.pi)
+            # (bins outside an ROI crop come back as NaN and show as 'bad')
+            lag_grid = expand_to_grid(phase_lags, img_props).reshape(grid_shape)
+            plv_grid = expand_to_grid(plvs, img_props).reshape(grid_shape)
+            lag_im = ax_lag.imshow(lag_grid, cmap=lag_cmap, vmin=-np.pi, vmax=np.pi)
             lag_cbar = fig.colorbar(lag_im, ax=ax_lag, ticks=[-np.pi, -np.pi / 2, 0, np.pi / 2, np.pi])
             lag_cbar.ax.set_yticklabels(['±π', '-π/2 (behind)', '0', 'π/2 (ahead)', '±π'])
-            plv_im = ax_plv.imshow(plvs.reshape(grid_shape), cmap=plv_cmap, vmin=0, vmax=1)
+            plv_im = ax_plv.imshow(plv_grid, cmap=plv_cmap, vmin=0, vmax=1)
             fig.colorbar(plv_im, ax=ax_plv)
             for ax in [ax_lag, ax_plv]:
                 ax.set_xticks([])

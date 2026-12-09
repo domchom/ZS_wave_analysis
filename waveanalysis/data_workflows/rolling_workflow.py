@@ -8,7 +8,8 @@ import waveanalysis.plotting as pt
 import waveanalysis.signal_processing as sp
 import waveanalysis.housekeeping.housekeeping_functions as hf
 
-from waveanalysis.data_workflows._helpers import _setup_workflow, _load_image_props, _smooth_bin_values_inplace
+from waveanalysis.data_workflows._helpers import _setup_workflow, _load_image_props, _smooth_bin_values_inplace, _apply_roi_crop
+from waveanalysis.image_props.roi_mask import load_rois
 from waveanalysis.image_props.image_bin_calc import create_multi_frame_bin_array
 from waveanalysis.image_props.image_to_np_arrays import tiff_to_np_array_multi_frame
 from waveanalysis.signal_processing.correlation_functions import _peak_landmarks
@@ -53,6 +54,8 @@ def rolling_workflow(
     injection_ch4: bool = False,
     injection_frame: int = None,
     edge_height_fraction: float = 0.5,
+    use_roi: bool = False,
+    roi_min_overlap: float = 0.75,
 ) -> pd.DataFrame:
     '''
     This is the workflow for rolling analysis. It processes the image files in the specified folder 
@@ -80,6 +83,11 @@ def rolling_workflow(
     - pd.DataFrame: The summary data for each file.
     '''       
     file_names, start, now, main_save_path = _setup_workflow(folder_path, test)
+
+    # ROI crops drawn in the GUI; {} = analyze whole images
+    rois = load_rois(folder_path) if use_roi else {}
+    if use_roi and not rois:
+        print('ROI crop is on, but no ROIs were found -- analyzing whole images')
 
     print('Processing files...')
 
@@ -116,6 +124,13 @@ def rolling_workflow(
 
                 image_array = tiff_to_np_array_multi_frame(image_path)
                 bin_values, num_bins, num_x_bins, num_y_bins = create_multi_frame_bin_array(image=image_array, img_props=img_props)
+                img_props['num_x_bins'] = num_x_bins
+                img_props['num_y_bins'] = num_y_bins
+                bin_values, num_bins = _apply_roi_crop(
+                    bin_values, img_props, rois, file_name,
+                    image_shape=image_array.shape[-2:],
+                    roi_min_overlap=roi_min_overlap, log_params=log_params,
+                )
                 raw_bin_values = bin_values.copy() if smoothing else None
                 bin_values = _smooth_bin_values_inplace(bin_values, num_bins, num_channels, smoothing_params)
 
@@ -133,7 +148,7 @@ def rolling_workflow(
 
                 # Calculate the individual periods for each channel
                 indv_periods = np.zeros(shape=(num_submovies, num_channels, num_bins))
-                its = num_submovies*num_channels*num_x_bins*num_y_bins
+                its = num_submovies*num_channels*num_bins
                 with tqdm(total = its, miniters=its/100) as pbar:
                     pbar.set_description( 'Periods: ')
                     for submovie in range(num_submovies):
@@ -157,7 +172,7 @@ def rolling_workflow(
                 indv_max_rising_slopes = np.zeros(shape=(num_submovies, num_channels, num_bins))
                 indv_max_falling_slopes = np.zeros(shape=(num_submovies, num_channels, num_bins))
 
-                its = num_submovies*num_channels*num_x_bins*num_y_bins
+                its = num_submovies*num_channels*num_bins
                 with tqdm(total = its, miniters=its/100) as pbar:
                     pbar.set_description('Peak Props: ')
                     for submovie in range(num_submovies):

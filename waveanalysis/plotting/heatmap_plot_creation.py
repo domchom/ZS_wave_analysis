@@ -2,6 +2,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 from waveanalysis.housekeeping.housekeeping_functions import get_channel_name, get_channel_combo_name
 from waveanalysis.plotting.style import style_context
+from waveanalysis.image_props.roi_mask import roi_outline
 
 # Per-channel metrics: key in img_metrics -> colorbar label
 def _edge_percent(edge_height_fraction: float) -> str:
@@ -75,6 +76,9 @@ def plot_metric_heatmaps_workflow(
     channel_combos = img_props.get('channel_combos', [])
     channel_names  = img_props.get('channel_names')
     edge_height_fraction = img_props.get('edge_height_fraction', 0.5)
+    # ROI crop: analyzed bins are a subset of the grid; map them back for display
+    roi_index = img_props.get('roi_bin_index')
+    roi = img_props.get('roi')
 
     # First frame of each channel as background
     bg_images = {ch: image_array[0, 0, ch, :, :] for ch in range(num_channels)}
@@ -82,7 +86,7 @@ def plot_metric_heatmaps_workflow(
     heatmap_figs = {}
 
     # --- 1. GENERATE BIN REFERENCE CHART ---
-    total_bins = num_x_bins * num_y_bins
+    total_bins = img_props['num_bins']
     bin_ids = np.arange(1, total_bins + 1, dtype=float)
 
     # Use Channel 1 as the background for the reference chart
@@ -99,6 +103,8 @@ def plot_metric_heatmaps_workflow(
         cbar_label='Bin ID Number',
         pixel_size=pixel_size,
         pixel_unit=pixel_unit,
+        roi_index=roi_index,
+        roi=roi,
         dark_plots=dark_plots,
         show_bin_ids=True # Trigger text labels and grid lines
     )
@@ -126,6 +132,8 @@ def plot_metric_heatmaps_workflow(
             cbar_label=cbar_label,
             pixel_size=pixel_size,
             pixel_unit=pixel_unit,
+            roi_index=roi_index,
+            roi=roi,
             dark_plots=dark_plots,
             show_bin_ids=False, # Ensure other metrics don't have lines
             cmap_name=cmap_name,
@@ -157,6 +165,8 @@ def plot_metric_heatmaps_workflow(
                 cbar_label=cbar_label,
                 pixel_size=pixel_size,
                 pixel_unit=pixel_unit,
+                roi_index=roi_index,
+                roi=roi,
                 dark_plots=dark_plots,
                 show_bin_ids=False
             )
@@ -382,6 +392,8 @@ def _return_metric_figure(
     dark_plots: bool,
     show_bin_ids: bool = False,
     cmap_name: str = 'inferno',
+    roi_index: np.ndarray = None,
+    roi: dict = None,
 ) -> plt.Figure:
     n_panels  = len(panels)
     height_px, width_px = panels[0][1].shape
@@ -423,6 +435,8 @@ def _return_metric_figure(
                 pixel_size=pixel_size,
                 pixel_unit=pixel_unit,
                 show_bin_ids=show_bin_ids,
+                roi_index=roi_index,
+                roi=roi,
             )
             _draw_hist_panel(
                 ax=ax_d,
@@ -458,7 +472,13 @@ def _draw_heatmap_panel(
     pixel_size: float,
     pixel_unit: str,
     show_bin_ids: bool = False,
+    roi_index: np.ndarray = None,
+    roi: dict = None,
 ):
+    if roi_index is not None:
+        full = np.full(num_x_bins * num_y_bins, np.nan)
+        full[roi_index] = values
+        values = full
     grid        = values.reshape(num_x_bins, num_y_bins)
     grid_masked = np.ma.masked_invalid(grid)
 
@@ -527,6 +547,12 @@ def _draw_heatmap_panel(
         if num_x_bins > 1:
             h_lines = y_centers[:-1] + step/2.0
             ax.hlines(h_lines, xmin=col_start, xmax=col_end, **line_style)
+
+    if roi is not None:
+        outline = roi_outline(roi)
+        ax.plot(outline[:, 0], outline[:, 1], color='cyan', linewidth=1, alpha=0.9)
+        ax.set_xlim(-0.5, width_px - 0.5)
+        ax.set_ylim(height_px - 0.5, -0.5)
 
     _add_scale_bar(ax, width_px, height_px, pixel_size, pixel_unit)
 

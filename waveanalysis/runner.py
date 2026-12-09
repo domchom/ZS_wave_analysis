@@ -126,6 +126,9 @@ def _build_log_params(params, analysis_type):
             "Dark Plots": params["plot_flags"]["dark_plots"],
             "Group Stats": params["plot_flags"].get("group_stats", True),
             "Group Stats Test": params["plot_flags"].get("group_stats_test", "nonparametric"),
+            "Group Zero Axis": params["plot_flags"].get("group_zero_axis", False),
+            "ROI Crop": params.get("use_roi", False),
+            "ROI Min Overlap(%)": params.get("roi_min_overlap", 75),
         })
     elif analysis_type == "rolling":
         log_params.update({
@@ -135,6 +138,8 @@ def _build_log_params(params, analysis_type):
             "Plotting errors": [],
             "Rise/Fall Landmark Height": params.get("edge_height_fraction", 0.5),
             "Dark Plots": params["dark_plots"],
+            "ROI Crop": params.get("use_roi", False),
+            "ROI Min Overlap(%)": params.get("roi_min_overlap", 75),
         })
     elif analysis_type == "kymograph":
         log_params.update({
@@ -161,6 +166,7 @@ def _build_log_params(params, analysis_type):
             "Dark Plots": params["plot_flags"]["dark_plots"],
             "Group Stats": params["plot_flags"].get("group_stats", True),
             "Group Stats Test": params["plot_flags"].get("group_stats_test", "nonparametric"),
+            "Group Zero Axis": params["plot_flags"].get("group_zero_axis", False),
             "Calc Wave Speeds": params["calculate_wave_speeds"],
             "Plot Wave Speeds": True,
         })
@@ -228,6 +234,8 @@ def _run_analysis(gui):
                 edge_height_fraction=params["edge_height_fraction"],
                 group_order=params.get("group_order"),
                 group_labels=params.get("group_labels"),
+                use_roi=params.get("use_roi", False),
+                roi_min_overlap=params.get("roi_min_overlap", 75) / 100,
             )
 
         elif analysis_type == "rolling":
@@ -253,6 +261,8 @@ def _run_analysis(gui):
                 injection_ch4=params.get("injection_ch4", False),
                 injection_frame=params.get("injection_frame", None),
                 edge_height_fraction=params.get("edge_height_fraction", 0.5),
+                use_roi=params.get("use_roi", False),
+                roi_min_overlap=params.get("roi_min_overlap", 75) / 100,
             )
 
         elif analysis_type == "kymograph":
