@@ -27,6 +27,33 @@ def _natural_sort_key(s):
     return [int(t) if t.isdigit() else t.lower() for t in _re.split(r"(\d+)", s)]
 
 
+def _clean_path(path: str) -> str:
+    """Trim whitespace and one pair of matching quotes wrapping a pasted path
+    (e.g. '/Users/me/My Data' from Finder's "Copy as Pathname" or Terminal)."""
+    path = path.strip()
+    if len(path) >= 2 and path[0] == path[-1] and path[0] in "'\"":
+        path = path[1:-1].strip()
+    return path
+
+
+def _pil_to_photo(image, master=None):
+    """A Tk PhotoImage of a PIL image, without PIL.ImageTk.
+
+    ImageTk needs Pillow's _imagingtk extension to attach to the running Tk,
+    and that fails on some Python builds (e.g. the standalone ones uv
+    installs), leaving the image blank. Tk 8.6 reads PNG natively, so hand
+    it the image as PNG data instead.
+    """
+    import base64
+    import io
+
+    if image.mode not in ("1", "L", "LA", "RGB", "RGBA"):
+        image = image.convert("RGBA" if "A" in image.getbands() else "RGB")
+    buf = io.BytesIO()
+    image.save(buf, format="PNG", compress_level=1)
+    return tk.PhotoImage(master=master, data=base64.b64encode(buf.getvalue()), format="png")
+
+
 def _load_config():
     try:
         with open(_CONFIG_PATH) as f:
@@ -527,7 +554,7 @@ class _GUIBase(_TkBase):
         base = self._turing_logo_base()
         if base:
             try:
-                from PIL import Image, ImageDraw, ImageTk
+                from PIL import Image, ImageDraw
                 ss = max(size * 2, 2)  # supersample for clean circular edges
                 stroke = max(int(ss * 0.08), 1)
                 inner = max(ss - 2 * stroke, 2)
@@ -547,7 +574,7 @@ class _GUIBase(_TkBase):
                 # Keep the PhotoImage alive on the canvas itself, so reusing this
                 # for multiple windows (header + popups) doesn't clobber a shared
                 # reference and let an image get garbage-collected.
-                canvas._wa_logo_photo = ImageTk.PhotoImage(composed)
+                canvas._wa_logo_photo = _pil_to_photo(composed)
                 canvas.create_image(x, y, anchor="nw", image=canvas._wa_logo_photo)
                 return x + size
             except Exception:
@@ -889,6 +916,18 @@ class _GUIBase(_TkBase):
         last_folder = cfg.get("last_folder", "")
         if last_folder and "folder_path" in self.vars:
             self.vars["folder_path"].set(last_folder)
+
+        # strip quotes around pasted folder paths, right in the entry box
+        if "folder_path" in self.vars:
+            folder_var = self.vars["folder_path"]
+
+            def _unquote_folder(*_):
+                raw = folder_var.get()
+                cleaned = _clean_path(raw)
+                if cleaned != raw:
+                    folder_var.set(cleaned)
+
+            folder_var.trace_add("write", _unquote_folder)
 
         # drag-and-drop
         if _DND_AVAILABLE:
@@ -1290,7 +1329,7 @@ class _GUIBase(_TkBase):
         self.start_analysis()
 
     def _on_folder_drop(self, event):
-        path = event.data.strip().strip("{}")
+        path = _clean_path(event.data.strip().strip("{}"))
         if os.path.isdir(path):
             self.vars["folder_path"].set(path)
 
@@ -2270,7 +2309,7 @@ class _RoiEditorWindow(tk.Toplevel):
         return (round(x, 1), round(y, 1))
 
     def _redraw(self):
-        from PIL import Image, ImageTk
+        from PIL import Image
         from waveanalysis.image_props.roi_mask import is_valid_roi, roi_bin_overlap, roi_outline
 
         if not self.winfo_exists():
@@ -2295,7 +2334,7 @@ class _RoiEditorWindow(tk.Toplevel):
         if key not in self._photo_cache:
             self._photo_cache = {k: v for k, v in self._photo_cache.items() if k[0] == name}
             resample = Image.NEAREST if scale >= 1 else Image.BILINEAR
-            self._photo_cache[key] = ImageTk.PhotoImage(Image.fromarray(img8).resize((dw, dh), resample))
+            self._photo_cache[key] = _pil_to_photo(Image.fromarray(img8).resize((dw, dh), resample))
         self.canvas.delete("all")
         self.canvas.create_image(*self._offset, image=self._photo_cache[key], anchor="nw")
 
@@ -2545,7 +2584,6 @@ class _ImagePreviewWindow(tk.Toplevel):
         self.after(50, self._draw)
 
     def _draw(self):
-        from PIL import ImageTk
 
         cw = self.canvas.winfo_width()
         ch = self.canvas.winfo_height()
@@ -2553,7 +2591,7 @@ class _ImagePreviewWindow(tk.Toplevel):
             return
         image = self._source_image.copy()
         image.thumbnail((cw - 8, ch - 8))
-        self._photo = ImageTk.PhotoImage(image)
+        self._photo = _pil_to_photo(image)
         self.canvas.delete("all")
         self.canvas.create_image(cw // 2, ch // 2, image=self._photo)
 
@@ -3222,13 +3260,13 @@ class _PlotViewer(tk.Toplevel):
         rel = os.path.relpath(fp, self.results_path)
         self.file_label.configure(text=f"[{self.current_index+1}/{len(self.image_files)}]  {rel}")
         try:
-            from PIL import Image, ImageTk
+            from PIL import Image
             img = Image.open(fp)
             cw, ch = self.canvas.winfo_width(), self.canvas.winfo_height()
             if cw < 50 or ch < 50:
                 cw, ch = 700, 600
             img.thumbnail((cw - 10, ch - 10), Image.LANCZOS)
-            self._photo = ImageTk.PhotoImage(img)
+            self._photo = _pil_to_photo(img)
             self.canvas.delete("all")
             self.canvas.create_image(cw // 2, ch // 2, image=self._photo)
         except ImportError:
@@ -4097,12 +4135,12 @@ class _InfoPanel(tk.Toplevel):
         if path is None:
             return None
         try:
-            from PIL import Image, ImageTk
+            from PIL import Image
             image = Image.open(path)
             if image.width > _HELP_IMAGE_WIDTH:
                 h = round(image.height * _HELP_IMAGE_WIDTH / image.width)
                 image = image.resize((_HELP_IMAGE_WIDTH, h), Image.LANCZOS)
-            photo = ImageTk.PhotoImage(image)
+            photo = _pil_to_photo(image)
         except Exception:
             return None
         self._photo_refs.append(photo)
